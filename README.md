@@ -54,11 +54,11 @@ layers in the way.
 
 ## Core Features
 
-* **59 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
+* **62 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
   spectrograms, dot-matrix LED meters, true stereo XY oscilloscopes (including a
   phosphor CRT scope for oscilloscope music), and more. Grouped in the picker as
   Instruments, Generative and **Overlays**.
-* **22 Overlay Visuals:** A dedicated set built to composite over a camera feed —
+* **25 Overlay Visuals:** A dedicated set built to composite over a camera feed —
   mostly black, sparse or edge-weighted, and calm enough to decorate a shot
   rather than compete with it. They go genuinely dark in silence, learning what
   your room sounds like when quiet, so nothing sits lit between tracks.
@@ -81,6 +81,16 @@ layers in the way.
   shows a **dashboard** — visuals, settings and lighting side by side, all live —
   since the canvas itself is going to the client. Output is converted to Rec.709
   on the way out so colours match what the app shows.
+* **Simulated, Not Faked:** Three of the overlays run real physics rather than
+  noise dressed up to look like it. **Murmuration** flocks 1,400 birds under the
+  actual boids rules, with a spatial hash so each one only consults its
+  neighbours — the splits and filaments are emergent, not authored.
+  **Ink Bloom** solves incompressible fluid on a 128x72 grid, with a Jacobi
+  pressure projection, vorticity confinement and second-order MacCormack
+  advection, so a curl thrown off by a bass hit is still travelling seconds
+  later. **Dielectric** grows its branching discharge by space colonisation, the
+  algorithm behind leaf venation, so the channel forks where it genuinely runs
+  out of room.
 * **Second Display Output:** Send the canvas to a projector, TV or second
   monitor in real fullscreen, and keep the controls on the machine in front of
   you. The panels move into a window of their own on your display, so nothing

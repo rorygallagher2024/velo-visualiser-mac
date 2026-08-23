@@ -43,6 +43,9 @@ enum SceneCatalog {
         "Abyssal Drift",
         "Prism Monolith",
         "Magnetosphere",
+        "Murmuration",
+        "Ink Bloom",
+        "Dielectric",
     ]
 
     /// Indices of the overlay visuals, in catalogue order.
@@ -119,6 +122,9 @@ enum SceneCatalog {
         "Abyssal Drift",
         "Prism Monolith",
         "Magnetosphere",
+        "Murmuration",
+        "Ink Bloom",
+        "Dielectric",
     ]
 
     static func makeAll() -> [VeloScene] {
@@ -182,6 +188,9 @@ enum SceneCatalog {
             AbyssalDriftScene(),
             PrismMonolithScene(),
             MagnetosphereScene(),
+            MurmurationScene(),
+            InkBloomScene(),
+            DielectricScene(),
         ]
     }
 

@@ -29,6 +29,19 @@ import UniformTypeIdentifiers
 ///   person at the screen is to look at the pixels.
 enum SelfTest {
 
+    /// Frames rendered per scene before it is judged.
+    ///
+    /// Forty-five is enough for a scene whose state is a smoothed band level,
+    /// but not for one that has to converge: a flock spends its first second
+    /// looking exactly like the random cloud it started as, and a fluid has not
+    /// yet carried anything anywhere. `VELO_SELFTEST_FRAMES=600` renders ten
+    /// seconds instead, which is the only way to see what those settle into.
+    private static var frameCount: Int {
+        guard let raw = ProcessInfo.processInfo.environment["VELO_SELFTEST_FRAMES"],
+              let n = Int(raw), n > 20 else { return 45 }
+        return n
+    }
+
     /// Anything below this fraction of lit pixels is reported as a failure.
     /// Deliberately low: an oscilloscope trace is a thin line on a black field
     /// and legitimately covers well under one percent.
@@ -81,7 +94,7 @@ enum SelfTest {
             // one with history needs a few columns before it has anything to
             // show. Judging any of them on frame one would be unfair.
             var gpu: [Double] = []
-            for frame in 0..<45 {
+            for frame in 0..<Self.frameCount {
                 audio.injectTestSignal()
                 let t = renderer.renderOffscreen(
                     into: target, audio: audio, time: Float(frame) * 0.05)
