@@ -54,7 +54,7 @@ layers in the way.
 
 ## Core Features
 
-* **62 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
+* **63 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
   spectrograms, dot-matrix LED meters, true stereo XY oscilloscopes (including a
   phosphor CRT scope for oscilloscope music), and more. Grouped in the picker as
   Instruments, Generative and **Overlays**.
@@ -81,6 +81,15 @@ layers in the way.
   shows a **dashboard** — visuals, settings and lighting side by side, all live —
   since the canvas itself is going to the client. Output is converted to Rec.709
   on the way out so colours match what the app shows.
+* **A Room, Not a Backdrop:** **Dancefloor** is a real 3D world — a crowd of
+  nineteen stick figures on a lattice floor, seen through an orbiting
+  perspective camera, with their reflections in the floor beneath them. Each
+  figure has a seventeen-joint skeleton whose pose is *solved* every frame, not
+  played back: the pelvis bounces and shifts weight on the beat, the feet stay
+  where they were put, and the knees are found by inverse kinematics from
+  wherever the body has got to. Four dance styles and a per-dancer phase offset,
+  so it reads as a crowd hearing one track rather than one dancer copied twenty
+  times.
 * **Simulated, Not Faked:** Three of the overlays run real physics rather than
   noise dressed up to look like it. **Murmuration** flocks 1,400 birds under the
   actual boids rules, with a spatial hash so each one only consults its
