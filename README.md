@@ -54,7 +54,7 @@ layers in the way.
 
 ## Core Features
 
-* **64 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
+* **65 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
   spectrograms, dot-matrix LED meters, true stereo XY oscilloscopes (including a
   phosphor CRT scope for oscilloscope music), and more. Grouped in the picker as
   Instruments, Generative and **Overlays**.
@@ -81,6 +81,16 @@ layers in the way.
   shows a **dashboard** — visuals, settings and lighting side by side, all live —
   since the canvas itself is going to the client. Output is converted to Rec.709
   on the way out so colours match what the app shows.
+* **Colour That Is Actually Frequency:** In **Cymatics**, each of nine
+  frequencies is mapped by octave onto 380-700 nm and pushed through the CIE
+  1931 colour matching functions — so a kick lands at deep red, a hi-hat at
+  violet, and the mid-range is brilliant because that is where the eye is. The
+  dots are sand on a vibrating plate: each frequency's grains settle into that
+  frequency's own Chladni figure, and they are not placed on it — a grain on an
+  antinode is thrown on every cycle while one on a nodal line is not, so the
+  pattern precipitates on its own. Mode number rises with frequency exactly as
+  a plate's resonances do, so bass draws a few broad lines and treble a fine
+  lattice.
 * **Real Volumetric Lasers:** **Beamwork** is a laser rig in a hazy room, and
   the beams are *integrated*, not drawn. Each is a line light, and what reaches
   the lens is the light the haze scatters out of it along the view ray — a
