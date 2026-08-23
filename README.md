@@ -54,7 +54,7 @@ layers in the way.
 
 ## Core Features
 
-* **63 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
+* **64 Audio-Reactive Visuals:** Waveforms, spectra, particle fluids, scrolling
   spectrograms, dot-matrix LED meters, true stereo XY oscilloscopes (including a
   phosphor CRT scope for oscilloscope music), and more. Grouped in the picker as
   Instruments, Generative and **Overlays**.
@@ -81,6 +81,16 @@ layers in the way.
   shows a **dashboard** — visuals, settings and lighting side by side, all live —
   since the canvas itself is going to the client. Output is converted to Rec.709
   on the way out so colours match what the app shows.
+* **Real Volumetric Lasers:** **Beamwork** is a laser rig in a hazy room, and
+  the beams are *integrated*, not drawn. Each is a line light, and what reaches
+  the lens is the light the haze scatters out of it along the view ray — a
+  closed-form arctangent rather than a raymarch, so sixteen of them cost a fixed
+  handful of arithmetic per pixel with no step count and no banding. That is why
+  a beam aimed at the camera blazes and the same beam seen side-on is a thin
+  line, which a billboard can never do. The floor is a genuine mirror ray: what
+  appears in it is the rig seen from the reflected direction, so beams sweeping
+  toward you sweep the other way in their own reflection. Four choreographed
+  looks that morph on the bar line, never cutting.
 * **A Room, Not a Backdrop:** **Dancefloor** is a real 3D world — a crowd of
   nineteen stick figures on a lattice floor, seen through an orbiting
   perspective camera, with their reflections in the floor beneath them. Each

@@ -126,6 +126,7 @@ enum SceneCatalog {
         "Ink Bloom",
         "Dielectric",
         "Dancefloor",
+        "Beamwork",
     ]
 
     static func makeAll() -> [VeloScene] {
@@ -193,6 +194,7 @@ enum SceneCatalog {
             InkBloomScene(),
             DielectricScene(),
             DancefloorScene(),
+            BeamworkScene(),
         ]
     }
 
