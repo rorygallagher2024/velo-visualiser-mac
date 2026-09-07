@@ -22,6 +22,12 @@ import UniformTypeIdentifiers
 ///   very nearly linear in pixel count, so a figure measured at 1080p says
 ///   little about a scene running fullscreen on a 4K panel — a Starscape that
 ///   looked comfortable at 5 ms here was really costing four times that.
+/// * `VELO_SELFTEST_ONLY=<text>` runs only the scenes whose name contains
+///   that text, case-insensitively. Sixty-six visuals at a high frame count is
+///   minutes of rendering, which makes `VELO_SELFTEST_FRAMES` unusable for
+///   iterating on one scene — and a scene with a show structure needs hundreds
+///   of frames before there is anything characteristic to look at.
+///
 /// * `VELO_SELFTEST_DUMP=<dir>` writes each scene's frame out as a PNG. The
 ///   statistics below say a scene is not blank and not deaf; they cannot say it
 ///   is not *ugly*. A star field that aliases into hard blocks scores exactly
@@ -86,7 +92,10 @@ enum SelfTest {
         var failures = 0
         print("[selftest] \(SceneCatalog.names.count) visuals at \(width)x\(height), \(String(format: "%.1f", Double(width * height) / 1e6)) Mpx")
 
+        let only = ProcessInfo.processInfo.environment["VELO_SELFTEST_ONLY"]
         for (index, name) in SceneCatalog.names.enumerated() {
+            if let only, !only.isEmpty,
+               name.range(of: only, options: .caseInsensitive) == nil { continue }
             renderer.selectScene(index)
             quiet.selectScene(index)
 
@@ -110,6 +119,13 @@ enum SelfTest {
             if let dumpDirectory {
                 dump(target, width: width, height: height, directory: dumpDirectory,
                      file: String(format: "%02d-%@.png", index, name))
+                // The silent render too. `reacts` says a scene responds to
+                // audio; it cannot say the scene is *off* without any. A screen
+                // that keeps a lit strip across it in a silent room scores a
+                // perfectly healthy reaction, and the only way to see that is
+                // to look at the quiet frame.
+                dump(quietTarget, width: width, height: height, directory: dumpDirectory,
+                     file: String(format: "%02d-%@-quiet.png", index, name))
             }
 
             // Scaled to the render height. A one-pixel trace covers 1/height of
