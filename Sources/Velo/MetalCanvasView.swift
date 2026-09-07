@@ -251,6 +251,7 @@ final class MetalCanvasNSView: NSView {
     var lastSendRequest = 0
 
     var onCycleDisplay: (() -> Void)?
+    var onToggleBpm: (() -> Void)?
 
     /// A move asked for while fullscreen, waiting for the Space to close.
     private var pendingMove: NSScreen?
@@ -282,6 +283,7 @@ final class MetalCanvasNSView: NSView {
         case "d": onCycleDensity?()
         case "v": onToggleVisualPicker?()
         case "e": onCycleDisplay?()
+        case "c": onToggleBpm?()
         default:
             if let n = numberKey(in: event) {
                 changeScene(to: n)
@@ -683,6 +685,7 @@ struct MetalCanvasView: NSViewRepresentable {
     /// the second ask indistinguishable from the first.
     var sendToDisplayRequest: Int
     var onCycleDisplay: () -> Void
+    var onToggleBpm: () -> Void
 
     func makeNSView(context: Context) -> MetalCanvasNSView {
         let view = MetalCanvasNSView(frame: .zero)
@@ -708,6 +711,7 @@ struct MetalCanvasView: NSViewRepresentable {
         view.visualsFaded = visualsFaded
         view.preferredDisplayName = preferredDisplayName
         view.onCycleDisplay = onCycleDisplay
+        view.onToggleBpm = onToggleBpm
         // Adopt the count rather than starting from zero, so a display restored
         // from last session is remembered without being acted on.
         view.lastSendRequest = sendToDisplayRequest
@@ -736,6 +740,7 @@ struct MetalCanvasView: NSViewRepresentable {
         nsView.visualsFaded = visualsFaded
         nsView.preferredDisplayName = preferredDisplayName
         nsView.onCycleDisplay = onCycleDisplay
+        nsView.onToggleBpm = onToggleBpm
 
         if sendToDisplayRequest != nsView.lastSendRequest {
             nsView.lastSendRequest = sendToDisplayRequest

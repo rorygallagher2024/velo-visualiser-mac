@@ -68,7 +68,8 @@ struct ContentView: View {
                 visualsFaded: model.visualsFaded,
                 preferredDisplayName: model.outputDisplayName,
                 sendToDisplayRequest: model.sendToDisplayRequest,
-                onCycleDisplay: { model.cycleOutputDisplay() }
+                onCycleDisplay: { model.cycleOutputDisplay() },
+                onToggleBpm: { model.bpmOverlay.toggle() }
             )
             .ignoresSafeArea()
 
@@ -84,6 +85,17 @@ struct ContentView: View {
                           resolution: "3840 \u{00D7} 2160")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(.black)
+            }
+
+            if !model.syphonEnabled && model.bpmOverlay {
+                BpmOverlay(tempo: model.tempo)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity,
+                           alignment: .center)
+                    // Below centre. Most visuals put their subject in the
+                    // middle, and a number this size sitting on top of it is a
+                    // caption rather than a readout.
+                    .padding(.top, 210)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
             }
 
             if !model.syphonEnabled && model.perfOverlay {
@@ -130,6 +142,7 @@ struct ContentView: View {
         .animation(.easeOut(duration: 0.18), value: model.lightingOpen)
         .animation(.easeOut(duration: 0.18), value: model.visualPickerOpen)
         .animation(.easeOut(duration: 0.18), value: model.perfOverlay)
+        .animation(.smooth(duration: 0.34), value: model.bpmOverlay)
         .animation(.easeOut(duration: 0.18), value: model.syphonEnabled)
         .onReceive(tick) { _ in
             if model.linkEnabled {
@@ -137,6 +150,7 @@ struct ContentView: View {
                 model.linkBpm = LinkSync.statusBpm
             }
             if let stats = model.statsBox.stats { model.perf = stats.snapshot }
+            model.tempo = BeatBus.current.tempo.snapshot
             model.audioStatus = model.audio.status()
         }
         .onDrop(of: [.audio], isTargeted: nil) { providers in
@@ -174,6 +188,9 @@ struct ContentView: View {
                 if model.lightingOpen {
                     model.menuOpen = false; model.visualPickerOpen = false
                 }
+                return nil
+            case "c":
+                model.bpmOverlay.toggle()
                 return nil
             case "e":
                 model.cycleOutputDisplay()
@@ -583,6 +600,15 @@ private struct ControlPanel: View {
                     caption("Applies in windowed and fullscreen alike. A 60 fps "
                             + "stream gains nothing from rendering faster, and the "
                             + "headroom keeps the machine cool and quiet.")
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("BPM counter", isOn: $model.bpmOverlay)
+                        .toggleStyle(.switch)
+                    caption("A large tempo readout over the visual, on the C "
+                            + "key. Takes the tempo from Ableton Link or 4/4 "
+                            + "mode when either is on, and otherwise times the "
+                            + "beats it detects.")
                 }
 
                 VStack(alignment: .leading, spacing: 6) {

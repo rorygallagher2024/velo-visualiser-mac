@@ -64,6 +64,11 @@ final class BeatBus: @unchecked Sendable {
 
     // ---- Internal state, driven by update() ----
 
+    /// Tempo for the BPM readout. Additive: it reads the beat count and the two
+    /// status tempos that are already published, and nothing here can change
+    /// what any of them do.
+    private(set) var tempo = TempoEstimator()
+
     private let detector = BeatDetector()
     private let fourFour = FourFourTracker()
     private var wasFourFour = false
@@ -223,6 +228,12 @@ final class BeatBus: @unchecked Sendable {
         }
 
         wasFourFour = FourFourSync.enabled && !LinkSync.enabled
+
+        // Last, and reading only what the branches above have already settled,
+        // so the readout can never influence the beat it is reporting on.
+        tempo.update(beatCount: beatCount,
+                     linkBpm: LinkSync.enabled ? LinkSync.statusBpm : 0,
+                     gridBpm: FourFourSync.enabled ? FourFourSync.statusBpm : 0)
         barPhase = barPhaseNow
     }
 }

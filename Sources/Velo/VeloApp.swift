@@ -55,6 +55,18 @@ final class AppModel {
     var perfOverlay = ProcessInfo.processInfo.environment["VELO_PERF"] != nil
     /// Polled from the render thread's stats at 4 Hz.
     var perf = PerfSnapshot()
+    /// The BPM readout, on the C key. Persisted: someone who wants a tempo on
+    /// screen wants it every night, not once.
+    var bpmOverlay = UserDefaults.standard.bool(forKey: "velo_bpm_overlay") {
+        didSet {
+            guard bpmOverlay != oldValue else { return }
+            UserDefaults.standard.set(bpmOverlay, forKey: "velo_bpm_overlay")
+        }
+    }
+    /// Tempo, polled at the same 4 Hz as the stats. Coarse on purpose — the
+    /// overlay is handed the last beat's timestamp and runs the phase forward
+    /// itself, so the animation does not inherit the polling rate.
+    var tempo = TempoEstimator.Snapshot()
     var audioStatus = AudioStatus()
     /// Polled at 4 Hz alongside perf stats so the UI refreshes.
     var linkPeers: Int = 0
@@ -547,6 +559,12 @@ final class AppModel {
         logDisplays()
         HueCredentialStore.migrateFromKeychain()
         if ProcessInfo.processInfo.environment["VELO_SELFTEST"] != nil { SelfTest.run() }
+        if let dir = ProcessInfo.processInfo.environment["VELO_UI_PREVIEW"] {
+            // Deferred to the run loop. SwiftUI's ImageRenderer needs AppKit up,
+            // and called from here — during the App's own initialisation — it
+            // simply never returns.
+            DispatchQueue.main.async { OverlayPreview.run(into: dir) }
+        }
         VeloLog.begin()
         audio.start(deviceUID: selectedDeviceUID)
 
