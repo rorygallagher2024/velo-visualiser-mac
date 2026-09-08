@@ -81,45 +81,6 @@ layers in the way.
   shows a **dashboard** — visuals, settings and lighting side by side, all live —
   since the canvas itself is going to the client. Output is converted to Rec.709
   on the way out so colours match what the app shows.
-* **Colour That Is Actually Frequency:** In **Cymatics**, each of nine
-  frequencies is mapped by octave onto 380-700 nm and pushed through the CIE
-  1931 colour matching functions — so a kick lands at deep red, a hi-hat at
-  violet, and the mid-range is brilliant because that is where the eye is. The
-  dots are sand on a vibrating plate: each frequency's grains settle into that
-  frequency's own Chladni figure, and they are not placed on it — a grain on an
-  antinode is thrown on every cycle while one on a nodal line is not, so the
-  pattern precipitates on its own. Mode number rises with frequency exactly as
-  a plate's resonances do, so bass draws a few broad lines and treble a fine
-  lattice.
-* **Real Volumetric Lasers:** **Beamwork** is a laser rig in a hazy room, and
-  the beams are *integrated*, not drawn. Each is a line light, and what reaches
-  the lens is the light the haze scatters out of it along the view ray — a
-  closed-form arctangent rather than a raymarch, so sixteen of them cost a fixed
-  handful of arithmetic per pixel with no step count and no banding. That is why
-  a beam aimed at the camera blazes and the same beam seen side-on is a thin
-  line, which a billboard can never do. The floor is a genuine mirror ray: what
-  appears in it is the rig seen from the reflected direction, so beams sweeping
-  toward you sweep the other way in their own reflection. Four choreographed
-  looks that morph on the bar line, never cutting.
-* **A Room, Not a Backdrop:** **Dancefloor** is a real 3D world — a crowd of
-  nineteen stick figures on a lattice floor, seen through an orbiting
-  perspective camera, with their reflections in the floor beneath them. Each
-  figure has a seventeen-joint skeleton whose pose is *solved* every frame, not
-  played back: the pelvis bounces and shifts weight on the beat, the feet stay
-  where they were put, and the knees are found by inverse kinematics from
-  wherever the body has got to. Four dance styles and a per-dancer phase offset,
-  so it reads as a crowd hearing one track rather than one dancer copied twenty
-  times.
-* **Simulated, Not Faked:** Three of the overlays run real physics rather than
-  noise dressed up to look like it. **Murmuration** flocks 1,400 birds under the
-  actual boids rules, with a spatial hash so each one only consults its
-  neighbours — the splits and filaments are emergent, not authored.
-  **Ink Bloom** solves incompressible fluid on a 128x72 grid, with a Jacobi
-  pressure projection, vorticity confinement and second-order MacCormack
-  advection, so a curl thrown off by a bass hit is still travelling seconds
-  later. **Dielectric** grows its branching discharge by space colonisation, the
-  algorithm behind leaf venation, so the channel forks where it genuinely runs
-  out of room.
 * **Second Display Output:** Send the canvas to a projector, TV or second
   monitor in real fullscreen, and keep the controls on the machine in front of
   you. The panels move into a window of their own on your display, so nothing
