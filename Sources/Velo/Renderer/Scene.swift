@@ -56,11 +56,15 @@ protocol VeloScene: AnyObject {
     /// on a texture the GPU may be reading serialises the queue: measured at
     /// 0.8 fps with the GPU sitting at 2.1 ms.
     var historyBuffer: MTLBuffer? { get }
+    /// Offscreen stages to run before `veloFragment`, in order. Empty for
+    /// almost everything; see ``ScenePassGraph`` for what earns one.
+    var passes: [ScenePass] { get }
 }
 
 extension VeloScene {
     func prepare(device: MTLDevice) {}
     var historyBuffer: MTLBuffer? { nil }
+    var passes: [ScenePass] { [] }
     var draw: SceneDraw { .fullscreenTriangle }
 
     /// Every scene shares one vertex stage: a fullscreen triangle generated from

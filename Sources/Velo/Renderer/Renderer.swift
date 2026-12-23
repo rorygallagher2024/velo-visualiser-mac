@@ -121,6 +121,11 @@ final class Renderer: @unchecked Sendable {
     private var transitioningFromScene: Int? = nil
     private var oldPipeline: MTLRenderPipelineState?
     private var oldPixelFormat: MTLPixelFormat?
+    /// Offscreen stages for the current and outgoing scene. Nil for the great
+    /// majority of visuals, which are a single draw.
+    private var passGraph: ScenePassGraph?
+    private var oldPassGraph: ScenePassGraph?
+    private var retired: [(frame: Int, textures: [MTLTexture], graph: ScenePassGraph?)] = []
     private var transitionTexture: MTLTexture?
 
     /// Metal 4 makes residency the app's job. A buffer that is not in a
@@ -333,7 +338,10 @@ final class Renderer: @unchecked Sendable {
         sceneLock.unlock()
         guard let target, target != sceneIndexStorage else { return }
 
+        retire(oldPassGraph)
+        oldPassGraph = nil
         if transitionsEnabled && pipeline != nil {
+            oldPassGraph = passGraph
             transitioningFromScene = sceneIndexStorage
             oldPipeline = pipeline
             oldPixelFormat = pixelFormat
@@ -341,8 +349,10 @@ final class Renderer: @unchecked Sendable {
         } else {
             transitioningFromScene = nil
             oldPipeline = nil
+            retire(passGraph)
             releaseTransitionTexture()
         }
+        passGraph = nil
 
         // Build first, swap second. A failed compile leaves the current scene
         // running rather than presenting a black canvas.
@@ -352,6 +362,8 @@ final class Renderer: @unchecked Sendable {
         if !buildPipeline(for: pixelFormat, force: true) {
             sceneLock.lock(); sceneIndexStorage = previous; sceneLock.unlock()
             library = nil
+            retire(oldPassGraph)
+            oldPassGraph = nil
             _ = buildPipeline(for: pixelFormat, force: true)
             transitioningFromScene = nil
             oldPipeline = nil
@@ -455,6 +467,16 @@ final class Renderer: @unchecked Sendable {
             fflush(stdout)
             return false
         }
+        // The offscreen stages have a fixed format, so an HDR toggle leaves
+        // them alone; only a new library needs new ones.
+        let passes = scenes[sceneIndex].passes
+        if passGraph == nil, !passes.isEmpty {
+            guard let graph = ScenePassGraph(
+                device: device, compiler: compiler, library: library,
+                passes: passes, framesInFlight: Self.maxFramesInFlight)
+            else { return false }
+            passGraph = graph
+        }
         pipeline = state
         pixelFormat = format
         return true
@@ -468,6 +490,7 @@ final class Renderer: @unchecked Sendable {
         guard buildPipeline(for: target.pixelFormat), let pipeline else { return 0 }
         let slot = frameIndex % Self.maxFramesInFlight
         frameIndex &+= 1
+        purgeRetired()
 
         let scene = scenes[sceneIndex]
         beatBus.update(audio: audio, dt: 1.0 / 60.0, time: time)
@@ -489,27 +512,9 @@ final class Renderer: @unchecked Sendable {
         allocator.reset()
         commandBuffer.beginCommandBuffer(allocator: allocator)
 
-        let pass = MTL4RenderPassDescriptor()
-        pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-        if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-            let table = argumentTables[slot][0]
-            encoder.setRenderPipelineState(pipeline)
-            table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-            table.setAddress(bandBuffers[slot].gpuAddress, index: 1)
-            if let history = scene.historyBuffer {
-                table.setAddress(history.gpuAddress, index: 2)
-            }
-            encoder.setArgumentTable(table, stages: .fragment)
-            encoder.setArgumentTable(table, stages: .vertex)
-            let draw = scene.draw
-            encoder.drawPrimitives(
-                primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-            encoder.endEncoding()
-        }
+        encodeScene(scene, pipeline: pipeline, graph: passGraph,
+                    data: bandBuffers[slot], into: target,
+                    slot: slot, table: 0, on: commandBuffer)
         commandBuffer.endCommandBuffer()
 
         // Metal's own timestamps, so the figure is GPU execution and not our
@@ -524,6 +529,81 @@ final class Renderer: @unchecked Sendable {
         queue.commit([commandBuffer], options: options)
         done.wait()
         return elapsed.seconds
+    }
+
+    /// Draw one scene into `target`: any offscreen stages it declares, then its
+    /// final fragment.
+    private func encodeScene(
+        _ scene: VeloScene, pipeline: MTLRenderPipelineState, graph: ScenePassGraph?,
+        data: MTLBuffer, into target: MTLTexture,
+        slot: Int, table tableIndex: Int, clearAlpha: Double = 1,
+        on commandBuffer: MTL4CommandBuffer
+    ) {
+        let uniforms = uniformBuffers[slot]
+        if let graph {
+            if let replaced = graph.resize(width: target.width, height: target.height) {
+                retire(textures: replaced, graph: nil)
+                graph.textures.forEach { residencySet?.addAllocation($0) }
+                residencySet?.commit()
+                residencySet?.requestResidency()
+            }
+            graph.encode(on: commandBuffer, slot: slot, uniforms: uniforms,
+                         data: data, history: scene.historyBuffer)
+        }
+
+        let pass = MTL4RenderPassDescriptor()
+        pass.colorAttachments[0].texture = target
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor =
+            MTLClearColor(red: 0, green: 0, blue: 0, alpha: clearAlpha)
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass)
+        else { return }
+
+        let table: MTL4ArgumentTable
+        if let graph {
+            ScenePassGraph.waitForEarlierPasses(encoder)
+            table = graph.finalTable(slot: slot, uniforms: uniforms,
+                                     data: data, history: scene.historyBuffer)
+        } else {
+            table = argumentTables[slot][tableIndex]
+            table.setAddress(uniforms.gpuAddress, index: 0)
+            table.setAddress(data.gpuAddress, index: 1)
+            if let history = scene.historyBuffer {
+                table.setAddress(history.gpuAddress, index: 2)
+            }
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setArgumentTable(table, stages: .fragment)
+        encoder.setArgumentTable(table, stages: .vertex)
+        let draw = scene.draw
+        encoder.drawPrimitives(
+            primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
+        encoder.endEncoding()
+    }
+
+    /// Put a finished scene's GPU resources aside until no frame can be using
+    /// them. Metal 4 command buffers do not retain what they reference, so
+    /// letting go at the moment of a scene switch would free textures that up
+    /// to `maxFramesInFlight` queued frames are still about to read.
+    private func retire(textures: [MTLTexture], graph: ScenePassGraph?) {
+        guard !textures.isEmpty || graph != nil else { return }
+        retired.append((frameIndex, textures, graph))
+    }
+
+    private func retire(_ graph: ScenePassGraph?) {
+        guard let graph else { return }
+        retire(textures: graph.textures, graph: graph)
+    }
+
+    private func purgeRetired() {
+        guard let first = retired.first,
+              frameIndex - first.frame > Self.maxFramesInFlight else { return }
+        while let r = retired.first, frameIndex - r.frame > Self.maxFramesInFlight {
+            r.textures.forEach { residencySet?.removeAllocation($0) }
+            retired.removeFirst()
+        }
+        residencySet?.commit()
     }
 
     func render(layer: CAMetalLayer, audio: AudioEngine, time: Float) {
@@ -553,6 +633,7 @@ final class Renderer: @unchecked Sendable {
         let encodeStart = CACurrentMediaTime()
         let slot = frameIndex % Self.maxFramesInFlight
         frameIndex &+= 1
+        purgeRetired()
 
         let dt = lastTime < 0 ? 1.0 / 120.0 : min(max(time - lastTime, 0), 0.1)
         let fade = stepFade(dt: dt)
@@ -570,6 +651,8 @@ final class Renderer: @unchecked Sendable {
                 // transitions are switched off.
                 transitioningFromScene = nil
                 oldPipeline = nil
+                retire(oldPassGraph)
+                oldPassGraph = nil
             }
         } else {
             transitionProgress = 1.0
@@ -643,50 +726,14 @@ final class Renderer: @unchecked Sendable {
             let oldScene = scenes[oldIndex]
             
             // Render old scene to renderTarget
-            let oldPass = MTL4RenderPassDescriptor()
-            oldPass.colorAttachments[0].texture = renderTarget
-            oldPass.colorAttachments[0].loadAction = .clear
-            oldPass.colorAttachments[0].storeAction = .store
-            oldPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: oldPass) {
-                let table = argumentTables[slot][0]
-                encoder.setRenderPipelineState(oldPSO)
-                table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-                table.setAddress(oldBandBuffers[slot].gpuAddress, index: 1)
-                if let history = oldScene.historyBuffer {
-                    table.setAddress(history.gpuAddress, index: 2)
-                }
-                encoder.setArgumentTable(table, stages: .fragment)
-                encoder.setArgumentTable(table, stages: .vertex)
-                let draw = oldScene.draw
-                encoder.drawPrimitives(
-                    primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-                encoder.endEncoding()
-            }
+            encodeScene(oldScene, pipeline: oldPSO, graph: oldPassGraph,
+                        data: oldBandBuffers[slot], into: renderTarget,
+                        slot: slot, table: 0, on: commandBuffer)
 
             // Render new scene to transitionTexture
-            let newPass = MTL4RenderPassDescriptor()
-            newPass.colorAttachments[0].texture = tTex
-            newPass.colorAttachments[0].loadAction = .clear
-            newPass.colorAttachments[0].storeAction = .store
-            newPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: newPass) {
-                let table = argumentTables[slot][1]
-                encoder.setRenderPipelineState(pipeline)
-                table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-                table.setAddress(bandBuffers[slot].gpuAddress, index: 1)
-                if let history = scene.historyBuffer {
-                    table.setAddress(history.gpuAddress, index: 2)
-                }
-                encoder.setArgumentTable(table, stages: .fragment)
-                encoder.setArgumentTable(table, stages: .vertex)
-                let draw = scene.draw
-                encoder.drawPrimitives(
-                    primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-                encoder.endEncoding()
-            }
+            encodeScene(scene, pipeline: pipeline, graph: passGraph,
+                        data: bandBuffers[slot], into: tTex,
+                        slot: slot, table: 1, clearAlpha: 0, on: commandBuffer)
 
             // Mix transitionTexture over renderTarget
             let mixPass = MTL4RenderPassDescriptor()
@@ -715,27 +762,9 @@ final class Renderer: @unchecked Sendable {
             }
         } else {
             // Normal render
-            let pass = MTL4RenderPassDescriptor()
-            pass.colorAttachments[0].texture = renderTarget
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-                let table = argumentTables[slot][0]
-                encoder.setRenderPipelineState(pipeline)
-                table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-                table.setAddress(bandBuffers[slot].gpuAddress, index: 1)
-                if let history = scene.historyBuffer {
-                    table.setAddress(history.gpuAddress, index: 2)
-                }
-                encoder.setArgumentTable(table, stages: .fragment)
-                encoder.setArgumentTable(table, stages: .vertex)
-                let draw = scene.draw
-                encoder.drawPrimitives(
-                    primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-                encoder.endEncoding()
-            }
+            encodeScene(scene, pipeline: pipeline, graph: passGraph,
+                        data: bandBuffers[slot], into: renderTarget,
+                        slot: slot, table: 0, on: commandBuffer)
         }
 
         // 2) If we rendered offscreen, scale-blit into the drawable via a
@@ -811,6 +840,7 @@ final class Renderer: @unchecked Sendable {
         let encodeStart = CACurrentMediaTime()
         let slot = frameIndex % Self.maxFramesInFlight
         frameIndex &+= 1
+        purgeRetired()
 
         let dt = lastTime < 0 ? 1.0 / 60.0 : min(max(time - lastTime, 0), 0.1)
         let fade = stepFade(dt: dt)
@@ -826,6 +856,8 @@ final class Renderer: @unchecked Sendable {
                 // transitions are switched off.
                 transitioningFromScene = nil
                 oldPipeline = nil
+                retire(oldPassGraph)
+                oldPassGraph = nil
             }
         } else {
             transitionProgress = 1.0
@@ -867,50 +899,14 @@ final class Renderer: @unchecked Sendable {
             let oldScene = scenes[oldIndex]
             
             // Render old scene
-            let oldPass = MTL4RenderPassDescriptor()
-            oldPass.colorAttachments[0].texture = offscreen
-            oldPass.colorAttachments[0].loadAction = .clear
-            oldPass.colorAttachments[0].storeAction = .store
-            oldPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: oldPass) {
-                let table = argumentTables[slot][0]
-                encoder.setRenderPipelineState(oldPSO)
-                table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-                table.setAddress(oldBandBuffers[slot].gpuAddress, index: 1)
-                if let history = oldScene.historyBuffer {
-                    table.setAddress(history.gpuAddress, index: 2)
-                }
-                encoder.setArgumentTable(table, stages: .fragment)
-                encoder.setArgumentTable(table, stages: .vertex)
-                let draw = oldScene.draw
-                encoder.drawPrimitives(
-                    primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-                encoder.endEncoding()
-            }
+            encodeScene(oldScene, pipeline: oldPSO, graph: oldPassGraph,
+                        data: oldBandBuffers[slot], into: offscreen,
+                        slot: slot, table: 0, on: commandBuffer)
 
             // Render new scene
-            let newPass = MTL4RenderPassDescriptor()
-            newPass.colorAttachments[0].texture = tTex
-            newPass.colorAttachments[0].loadAction = .clear
-            newPass.colorAttachments[0].storeAction = .store
-            newPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: newPass) {
-                let table = argumentTables[slot][1]
-                encoder.setRenderPipelineState(pipeline)
-                table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-                table.setAddress(bandBuffers[slot].gpuAddress, index: 1)
-                if let history = scene.historyBuffer {
-                    table.setAddress(history.gpuAddress, index: 2)
-                }
-                encoder.setArgumentTable(table, stages: .fragment)
-                encoder.setArgumentTable(table, stages: .vertex)
-                let draw = scene.draw
-                encoder.drawPrimitives(
-                    primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-                encoder.endEncoding()
-            }
+            encodeScene(scene, pipeline: pipeline, graph: passGraph,
+                        data: bandBuffers[slot], into: tTex,
+                        slot: slot, table: 1, clearAlpha: 0, on: commandBuffer)
 
             // Mix
             let mixPass = MTL4RenderPassDescriptor()
@@ -938,27 +934,9 @@ final class Renderer: @unchecked Sendable {
                 encoder.endEncoding()
             }
         } else {
-            let pass = MTL4RenderPassDescriptor()
-            pass.colorAttachments[0].texture = offscreen
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-
-            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
-                let table = argumentTables[slot][0]
-                encoder.setRenderPipelineState(pipeline)
-                table.setAddress(uniformBuffers[slot].gpuAddress, index: 0)
-                table.setAddress(bandBuffers[slot].gpuAddress, index: 1)
-                if let history = scene.historyBuffer {
-                    table.setAddress(history.gpuAddress, index: 2)
-                }
-                encoder.setArgumentTable(table, stages: .fragment)
-                encoder.setArgumentTable(table, stages: .vertex)
-                let draw = scene.draw
-                encoder.drawPrimitives(
-                    primitiveType: draw.primitive, vertexStart: 0, vertexCount: draw.vertexCount)
-                encoder.endEncoding()
-            }
+            encodeScene(scene, pipeline: pipeline, graph: passGraph,
+                        data: bandBuffers[slot], into: offscreen,
+                        slot: slot, table: 0, on: commandBuffer)
         }
 
         commandBuffer.endCommandBuffer()
