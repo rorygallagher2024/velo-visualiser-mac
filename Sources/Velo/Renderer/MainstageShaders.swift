@@ -56,7 +56,7 @@ extension MainstageScene {
     private static func bloomPass(_ level: Int) -> String {
         """
         fragment float4 msBloom\(level)(VSOut in [[stage_in]],
-                                 texture2d<float> src [[texture(\(level + 3))]])
+                                 texture2d<float> src [[texture(\(level + 4))]])
         {
             return float4(downsample(src, in.uv, \(level == 0 ? "true" : "false")), 1.0);
         }
@@ -88,7 +88,7 @@ extension MainstageScene {
         constant int JETS   = \(jets);
         constant int LASER0 = \(laserStart);
         constant int BEAMS  = \(beams);
-        constant float FOCAL = 1.963;
+        constant float FOCAL = \(focal);
         constant float BIG = 1.0e9;
 
         struct Data {
@@ -99,7 +99,7 @@ extension MainstageScene {
             float4 audio;      // presence, bass, mid, treble
             float4 timing;     // pulse, haze, beatPhase, beatIndex
             float4 show;       // energy, dropness, strobe, blinder
-            float4 extra;      // handsUp, crowdBob, co2, laserFire
+            float4 extra;      // handsUp, crowdBeat, co2, laserFire
             float4 wall;       // from, to, mix, level
             float4 colA;
             float4 colB;
@@ -733,124 +733,424 @@ extension MainstageScene {
 
     private static var crowdShader: String {
         """
-        struct Body {
-            float d;       // signed distance to the outline, metres
-            float2 g;      // which way the nearest edge is
-            float mat;     // 0 cloth, 1 hair, 2 skin, 3 phone
+        // ------------------------------------------------------------------
+        // Casting: two dozen people, sculpted in 3D once a frame
+        // ------------------------------------------------------------------
+        //
+        // The field holds hundreds, many deep in every pixel, so nobody out
+        // there can afford to be modelled. These can. `msPeople` marches each of
+        // them into a cell of one sheet as a surface direction, a coverage and a
+        // material, and the crowd is that sheet placed over and over: mirrored,
+        // rescaled, on its own time, in its own clothes. Lit where it stands, not
+        // where it was drawn, so no two copies read as the same person.
+
+        constant int CAST_X = 8, CAST_Y = 3;
+        constant int CLOSE_UPS = 12;       // drawn from higher up, for the near rows
+        constant int DJ = 23;
+        // From the small of the back to the reach of a raised hand. Lower than
+        // that is lost behind the next row.
+        constant float2 CELL_LO = float2(-0.50, 0.95);
+        constant float2 CELL_HI = float2(0.50, 2.20);
+
+        // Hair and hats: 0 crop, 1 long, 2 ponytail, 3 bun, 4 curls, 5 cap,
+        // 6 cap backwards, 7 beanie, 8 bob.
+        constant int HAIR[24] = { 1, 0, 6, 2, 4, 0, 3, 8, 7, 0, 1, 0,
+                                  0, 1, 5, 8, 2, 0, 1, 4, 3, 7, 0, 0 };
+        // 0 tee, 1 tank, 2 hoodie, 3 tee and backpack, 4 loose shirt, 5 crop top.
+        constant int TOP[24]  = { 1, 0, 0, 3, 0, 4, 5, 2, 0, 0, 0, 1,
+                                  0, 1, 0, 0, 5, 3, 0, 4, 1, 2, 0, 0 };
+        // 0 dancing low, 1 both hands up, 2 fist, 3 filming, 4 waving,
+        // 5 clapping, 6 a drink, 8 behind the decks.
+        constant int POSE[24] = { 0, 0, 2, 4, 3, 6, 1, 0, 0, 1, 5, 0,
+                                  2, 1, 0, 0, 4, 5, 3, 1, 0, 6, 0, 8 };
+        // Half the shoulder width. Hips and waist follow from it.
+        constant float WIDE[24] = { 0.166, 0.200, 0.206, 0.168, 0.192, 0.202, 0.164, 0.186,
+                                    0.198, 0.208, 0.168, 0.204, 0.204, 0.166, 0.198, 0.178,
+                                    0.164, 0.202, 0.170, 0.194, 0.166, 0.200, 0.196, 0.200 };
+
+        static inline float smin(float a, float b, float k)
+        {
+            float h = max(k - abs(a - b), 0.0) / k;
+            return min(a, b) - h * h * k * 0.25;
+        }
+        static inline float sdBall(float3 p, float3 r)
+        {
+            float k0 = length(p / r);
+            return k0 * (k0 - 1.0) / max(length(p / (r * r)), 1.0e-4);
+        }
+        /// A limb: a capsule that tapers.
+        static inline float sdLimb(float3 p, float3 a, float3 b, float ra, float rb)
+        {
+            float3 pa = p - a, ba = b - a;
+            float h = saturate(dot(pa, ba) / dot(ba, ba));
+            return length(pa - ba * h) - mix(ra, rb, h);
+        }
+        static inline float2 turn(float2 v, float a)
+        {
+            float s = sin(a), c = cos(a);
+            return float2(c * v.x - s * v.y, s * v.x + c * v.y);
+        }
+
+        struct Figure {
+            int hair, top;
+            float wide, waist, hip;
+            float yaw, headYaw, nod, sway;
+            float3 S[2], E[2], H[2];   // shoulder, elbow, wrist, right then left
+            float2 open;               // hand open, or a fist
+            bool phone, cup, decks;
         };
 
-        static inline void limb(float2 p, float2 a, float2 b, float r, float mat,
-                                thread Body &o)
-        {
-            float2 pa = p - a, ba = b - a;
-            float2 v = pa - ba * saturate(dot(pa, ba) / dot(ba, ba));
-            float l = length(v);
-            if (l - r < o.d) { o.d = l - r; o.g = v / max(l, 1.0e-4); o.mat = mat; }
-        }
-
-        static inline void ball(float2 p, float2 c, float2 stretch, float r, float mat,
-                                thread Body &o)
-        {
-            float2 v = (p - c) / stretch;
-            float l = length(v);
-            float k = min(stretch.x, stretch.y);
-            if ((l - r) * k < o.d) {
-                o.d = (l - r) * k; o.g = v / max(l, 1.0e-4); o.mat = mat;
-            }
-        }
-
-        /// The person standing at `q` in one row, as a distance field.
+        /// Works out where one of them is right now.
         ///
-        /// A distance rather than a mask because it does three jobs at once: it
-        /// anti-aliases the outline, it gives the rim light the real edge to
-        /// follow, and softening it by a few centimetres is depth of field, for
-        /// free, on the people nearest the lens.
-        static inline Body person(float2 q, float row, float bob, float hands,
-                                  thread float4 &who)
+        /// Everything moves on the beat, a little early or late. `up` brings each
+        /// person's arms up at their own point in the build, so hands rise across
+        /// a field and not all at once.
+        static inline Figure figure(int id, constant Data &d)
         {
-            const float pitch = 0.60;
-            Body o; o.d = 9.0; o.g = float2(0, 1); o.mat = 0.0;
-            float xr = q.x + hash2(float2(row, 7.0)) * pitch;
-            float n = floor(xr / pitch);
-            float h1 = hash2(float2(n, row));
-            float h2 = hash2(float2(n + 71.0, row - 13.0));
-            float h3 = hash2(float2(n - 31.0, row + 5.0));
-            float h4 = hash2(float2(n + 11.0, row + 23.0));
-            who = float4(h1, h2, h3, hash2(float2(n + 5.0, row - 41.0)));
-            // Nobody stands on a grid, and nobody holds still.
-            float u = (fract(xr / pitch) - 0.5) * pitch - (h3 - 0.5) * 0.10
-                    - sin(bob * 0.5 + h4 * 6.28) * 0.018;
+            Figure f;
+            f.hair = HAIR[id]; f.top = TOP[id];
+            f.wide = WIDE[id];
+            bool narrow = f.wide < 0.18;
+            f.waist = f.wide * (narrow ? 0.66 : 0.76);
+            f.hip = f.wide * (narrow ? 0.97 : 0.82);
+            float r1 = hash2(float2(id, 3.0)), r2 = hash2(float2(id, 11.0));
+            float r3 = hash2(float2(id, 29.0));
+            float life = 0.25 + 0.75 * saturate(d.show.x * 1.4);
+            float g = d.extra.y + (r1 - 0.5) * 0.22;
+            const float PI = 3.14159265;
+            float half_ = sin(g * PI), slow = sin(g * PI * 0.5 + r2 * 6.28);
+            float hit = pow(0.5 + 0.5 * cos(g * 2.0 * PI), 2.0);
 
-            float sh = 1.30 + h1 * 0.23
-                     + abs(sin(bob + h2 * 1.4)) * 0.075 * (0.25 + hands)
-                     // Now and then somebody is up on a friend's shoulders.
-                     + step(0.985, h4) * 0.62;
-            bool up = h2 < 0.06 + hands * 0.50;
-            float top = sh + (up ? 0.92 : 0.38);
-            if (q.y > top) { o.d = q.y - top + 0.02; return o; }
+            f.yaw = (r2 - 0.5) * 0.9 + slow * 0.10 * life;
+            f.headYaw = (r3 - 0.5) * 0.9 - f.yaw * 0.5;
+            f.nod = 0.05 + 0.16 * hit * life;
+            f.sway = half_ * 0.030 * life;
+            f.open = float2(1.0);
+            f.phone = f.cup = f.decks = false;
 
-            float2 p = float2(u, q.y);
-            float build = 0.92 + h3 * 0.20;
-            // Below the chest it is one packed mass: nobody can see the ground
-            // through a festival crowd.
-            limb(p, float2(0, -0.5), float2(0, 0.45), 0.33, 0.0, o);
-            limb(p, float2(0, 0.4), float2(0, sh - 0.42), 0.150 * build, 0.0, o);
-            limb(p, float2(-0.045, sh - 0.22), float2(0.045, sh - 0.22), 0.150 * build, 0.0, o);
-            // Shoulders slope. A level bar here gives everyone a coat hanger.
-            limb(p, float2(0.0, sh - 0.035), float2(-0.150 * build, sh - 0.110),
-                 0.062, 0.0, o);
-            limb(p, float2(0.0, sh - 0.035), float2(0.150 * build, sh - 0.110),
-                 0.062, 0.0, o);
-            // Trapezius. Without it a head sits on a shelf.
-            limb(p, float2(0, sh - 0.02), float2(0, sh + 0.05), 0.050, 2.0, o);
-
-            float2 head = float2(sin(bob * 0.5 + h1 * 6.28) * 0.012, sh + 0.165);
-            ball(p, head, float2(0.86, 1.08), 0.108, 1.0, o);
-            if (h4 < 0.30) {            // long hair
-                limb(p, head + float2(0, 0.01), head - float2(0, 0.17), 0.092, 1.0, o);
-            } else if (h4 < 0.40) {     // tied up
-                ball(p, head + float2(0.01, 0.125), float2(1.0), 0.042, 1.0, o);
-            } else if (h4 < 0.55) {     // cap, or a bucket hat
-                limb(p, head + float2(-0.085, 0.055), head + float2(0.085, 0.055),
-                     h4 < 0.48 ? 0.038 : 0.020, 0.0, o);
-            }
-
-            if (up) {
-                float w = bob + h1 * 9.0;
-                float2 s0 = float2(-0.155 * build, sh - 0.08);
-                float2 e0 = s0 + float2(-0.055 + 0.03 * sin(w), 0.235);
-                float2 f0 = e0 + float2(0.045 + 0.05 * sin(w * 1.3), 0.235 + h1 * 0.06);
-                limb(p, s0, e0, 0.041, h3 > 0.5 ? 2.0 : 0.0, o);
-                limb(p, e0, f0, 0.029, 2.0, o);
-                limb(p, f0, f0 + float2(0.006, 0.040), 0.031, 2.0, o);
-                limb(p, f0 + float2(0.006, 0.05), f0 + float2(0.012, 0.105), 0.021, 2.0, o);
-                limb(p, f0 + float2(0.02, 0.02), f0 + float2(0.052, 0.050), 0.011, 2.0, o);
-                if (h3 > 0.90) {
-                    // Filming it, instead of watching it.
-                    float2 c = abs(p - f0 - float2(0.02, 0.11)) - float2(0.042, 0.078);
-                    float dd = max(c.x, c.y);
-                    if (dd < 0.0 || dd < o.d) {
-                        o.d = dd; o.mat = 3.0;
-                        o.g = (p - f0 - float2(0.02, 0.11)) / float2(0.042, 0.078);
-                    }
-                } else if (h3 > 0.40) {
-                    float2 s1 = float2(0.155 * build, sh - 0.08);
-                    float2 e1 = s1 + float2(0.050 + 0.03 * sin(w + 2.1), 0.225);
-                    float2 f1 = e1 + float2(-0.040 + 0.05 * sin(w * 1.1 + 1.0),
-                                             0.225 + h3 * 0.07);
-                    limb(p, s1, e1, 0.040, h3 > 0.5 ? 2.0 : 0.0, o);
-                    limb(p, e1, f1, 0.028, 2.0, o);
-                    limb(p, f1, f1 + float2(-0.006, 0.040), 0.030, 2.0, o);
-                    limb(p, f1 + float2(-0.006, 0.05), f1 + float2(-0.012, 0.100),
-                         0.020, 2.0, o);
-                }
+            int pose = POSE[id];
+            float up = smoothstep(r3 * 0.55, r3 * 0.55 + 0.30, d.extra.x);
+            float3 low = float3(0.215 + 0.02 * half_, 1.06 + 0.05 * hit * life, -0.23);
+            float3 lowL = float3(0.225 - 0.02 * half_, 1.03 + 0.04 * hit * life, -0.19);
+            float3 a = low, b = lowL;                // where each hand wants to be
+            float ua = up, ub = up;
+            if (pose == 0) {
+                ua = ub = 0.0;
+            } else if (pose == 1) {
+                a = float3(0.31 + 0.05 * half_, 1.94 - 0.05 * hit, -0.13);
+                b = float3(0.29 - 0.05 * half_, 1.90 - 0.05 * hit, -0.17);
+            } else if (pose == 2) {
+                a = float3(0.22, 1.74 + 0.16 * hit, -0.22 + 0.08 * hit); ub = 0.0;
+                f.open.x = 0.0;
+            } else if (pose == 3) {
+                a = float3(0.108, 1.770, -0.30); b = float3(0.104, 1.762, -0.30);
+                ua = ub = smoothstep(0.02, 0.25, d.extra.x + d.show.x * 0.3);
+                f.phone = ua > 0.6; f.open = float2(0.0);
+            } else if (pose == 4) {
+                a = float3(0.26 + 0.13 * half_, 1.93, -0.12); ub = 0.0;
+            } else if (pose == 5) {
+                float c = abs(half_);
+                a = float3(0.045 + 0.11 * c, 1.86, -0.14); b = a;
+            } else if (pose == 6) {
+                a = float3(0.21, 1.43 + 0.03 * slow, -0.28); ua = 1.0; ub = 0.0;
+                f.open.x = 0.0; f.cup = true;
             } else {
-                limb(p, float2(-0.168 * build, sh - 0.13), float2(-0.215 * build, sh - 0.50),
-                     0.044, 0.0, o);
-                limb(p, float2(0.168 * build, sh - 0.13), float2(0.215 * build, sh - 0.50),
-                     0.044, 0.0, o);
+                a = float3(0.24 + 0.05 * half_, 1.90 - 0.06 * hit, -0.12);
+                low = float3(0.20 + 0.03 * slow, 1.04, -0.34);
+                b = lowL = float3(0.16, 1.04, -0.35);
+                ua = d.show.y; f.decks = true;
+                f.yaw = 3.14159 + 0.12 * slow; f.headYaw = 0.12 * slow; f.nod = 0.30 + 0.12 * hit;
             }
-            return o;
+            for (int i = 0; i < 2; ++i) {
+                float side = i == 0 ? 1.0 : -1.0;
+                float3 flip = float3(side, 1.0, 1.0);
+                float u = i == 0 ? ua : ub;
+                // Up past the front of the body, not straight through it.
+                float3 to = mix(i == 0 ? low : lowL, i == 0 ? a : b, u)
+                          + float3(0.06, 0.0, -0.16) * u * (1.0 - u) * 2.0;
+                float3 S = float3(f.wide * 0.93, 1.388 + 0.045 * u * step(1.6, a.y), 0.0);
+                const float A = 0.285, B = 0.255;
+                float3 v = to - S;
+                float L = clamp(length(v), 0.08, A + B - 0.012);
+                v = normalize(v);
+                float x = (A * A - B * B + L * L) / (2.0 * L);
+                float h = sqrt(max(A * A - x * x, 0.0));
+                float3 pole = mix(float3(0.7, -0.6, 0.55), float3(1.0, 0.0, -0.1), u);
+                // Holding something means elbows down, not out.
+                if (f.phone || f.cup) { pole = float3(0.55, -0.85, 0.0); }
+                pole = normalize(pole - v * dot(pole, v));
+                f.S[i] = S * flip;
+                f.E[i] = (S + v * x + pole * h) * flip;
+                f.H[i] = (S + v * L) * flip;
+            }
+            return f;
+        }
+
+        /// A hand on the end of a forearm. Four fingers for the price of one, by
+        /// folding space between them.
+        static inline float sdHand(float3 p, float3 E, float3 H, float open, float side)
+        {
+            float3 v = p - H;
+            float far = length(v);
+            if (far > 0.26) { return far - 0.20; }
+            float3 F = normalize(H - E);
+            float3 X = normalize(cross(F, float3(0.15 * side, 0.1, 1.0)));
+            float3 Z = cross(X, F);
+            float3 q = float3(dot(v, X) * -side, dot(v, F), dot(v, Z));
+            if (open < 0.5) {
+                // Closed: the back of the hand, four knuckles, a thumb across.
+                float i = clamp(floor(q.x / 0.0195), -2.0, 1.0) + 0.5;
+                float3 k = float3(q.x - i * 0.0195, q.y, abs(q.z));
+                float back = sdBall(q - float3(0, 0.040, 0), float3(0.039, 0.044, 0.027));
+                float curl = sdLimb(k, float3(0, 0.048, 0.021), float3(0, 0.074, 0.006), 0.0125, 0.0125);
+                float thumb = sdLimb(q, float3(0.036, 0.022, -0.012), float3(0.022, 0.062, -0.034), 0.013, 0.011);
+                return smin(smin(back, curl, 0.012), thumb, 0.010);
+            }
+            float palm = sdBall(q - float3(0.0, 0.048, 0.0), float3(0.043, 0.056, 0.020));
+            float splay = 1.0 + saturate(q.y - 0.07) * 4.0;
+            float i = clamp(floor(q.x / (0.021 * splay)), -2.0, 1.0) + 0.5;
+            float3 k = float3(q.x - i * 0.021 * splay, q.y, q.z);
+            float fingers = sdLimb(k, float3(0, 0.080, 0),
+                                   float3(0, 0.172 - 0.010 * i * i, -0.012), 0.0115, 0.0080);
+            float thumb = sdLimb(q, float3(0.026, 0.025, 0.0), float3(0.070, 0.088, -0.010),
+                                 0.015, 0.0095);
+            return smin(smin(palm, fingers, 0.018), thumb, 0.016);
+        }
+
+        // What a point on somebody is made of. In this order so that blending
+        // from one to the next never passes through something it is not.
+        constant float M_GEAR = -2.0, M_HAIR = -1.0, M_CLOTH = 0.0, M_SKIN = 1.0,
+                       M_PHONE = 2.0;
+
+        static inline void nearer(thread float2 &r, float d, float m)
+        {
+            if (d < r.x) { r = float2(d, m); }
+        }
+
+        /// Distance to one person, and what they are made of there. They face
+        /// away from us, down -z. Metres, standing at the origin.
+        __attribute__((noinline))
+        static float2 sdPerson(float3 p, thread const Figure &f)
+        {
+            p.x -= f.sway * smoothstep(0.7, 1.7, p.y);
+            float3 q = p;
+            q.xz = turn(q.xz, f.yaw);
+            float ax = abs(q.x);
+            float3 m = float3(ax, q.y, q.z);
+
+            // Trunk: ribcage, waist and hips run together, with a yoke of
+            // shoulder across the top and muscle sloping up into the neck.
+            float body = sdBall(q - float3(0, 1.235, 0.0), float3(f.wide * 0.88, 0.235, 0.118));
+            body = smin(body, sdBall(q - float3(0, 1.06, 0.0), float3(f.waist, 0.26, 0.098)), 0.07);
+            body = smin(body, sdBall(q - float3(0, 0.90, 0.005), float3(f.hip, 0.20, 0.130)), 0.09);
+            body = smin(body, sdLimb(m, float3(0, 1.392, 0.004),
+                                     float3(f.wide * 0.84, 1.378, 0.0), 0.062, 0.054), 0.08);
+            body = smin(body, sdLimb(m, float3(0.02, 1.480, 0.0),
+                                     float3(f.wide * 0.62, 1.415, 0.004), 0.040, 0.040), 0.05);
+            bool bare = f.top == 1 || f.top == 5;
+            float cloth = f.top == 2 || f.top == 4 ? body - 0.014 : body - 0.004;
+            float skin = sdLimb(q, float3(0, 1.40, 0.0), float3(0, 1.57, -0.018), 0.058, 0.050);
+
+            for (int i = 0; i < 2; ++i) {
+                float3 S = f.S[i], E = f.E[i], H = f.H[i];
+                float arm = min(sdLimb(q, S, E, 0.047, 0.037), sdLimb(q, E, H, 0.038, 0.025));
+                if (bare) {
+                    // Bare shoulder: the arm grows out of the body.
+                    cloth = smin(cloth, arm, 0.045);
+                } else {
+                    bool sleeved = f.top == 2;
+                    float r = sleeved || f.top == 4 ? 0.066 : 0.060;
+                    float3 cuff = mix(S, E, sleeved ? 1.0 : f.top == 4 ? 0.95 : 0.66);
+                    cloth = smin(cloth, sdLimb(q, S, cuff, 0.058, r), 0.050);
+                    if (sleeved) { cloth = smin(cloth, sdLimb(q, E, H, r, 0.042), 0.03); }
+                    skin = min(skin, arm);
+                }
+                skin = smin(skin, sdHand(q, E, H, f.open[i], i == 0 ? 1.0 : -1.0), 0.02);
+            }
+
+            float2 r = float2(cloth, M_CLOTH);
+            if (bare) {
+                // One surface, two materials: where the fabric stops, as a
+                // distance along it so the edge comes out smooth.
+                float strap = max(abs(ax - 0.092 + (q.y - 1.40) * 0.12) - 0.019, 1.30 - q.y);
+                float back = f.top == 1 ? q.y - 1.352 + 2.2 * max(ax - 0.095, 0.0)
+                                        : max(q.y - 1.322, 1.215 - q.y);
+                float fabric = max(min(min(strap, back), f.top == 1 ? 9.0 : q.y - 0.99),
+                                   ax - f.wide);
+                r.y = smoothstep(-0.003, 0.003, fabric);
+            }
+            nearer(r, skin, M_SKIN);
+
+            // Head, turning and nodding on the neck.
+            float3 h = q - float3(0, 1.525, -0.005);
+            float aside = length(h - float3(0, 0.02, 0.0)) - 0.32;
+            if (aside > 0.10 && !f.decks) { nearer(r, aside, M_HAIR); }
+            else {
+            h.xz = turn(h.xz, f.headYaw);
+            h.zy = turn(h.zy, -f.nod);
+            float hx = abs(h.x);
+            float3 hm = float3(hx, h.y, h.z);
+            float skull = sdBall(h - float3(0, 0.125, 0.006), float3(0.074, 0.094, 0.093));
+            skull = smin(skull, sdBall(h - float3(0, 0.055, -0.042), float3(0.056, 0.066, 0.056)), 0.05);
+            skull = min(skull, sdBall(hm - float3(0.077, 0.098, 0.004), float3(0.012, 0.030, 0.019)));
+            nearer(r, skull, M_SKIN);
+
+            int style = f.hair;
+            float3 crown = h - float3(0, 0.137, 0.012);
+            // A close crop: a cap of hair with a hairline at the nape and ears.
+            float crop = max(sdBall(crown, float3(0.082, 0.098, 0.100)),
+                             0.055 - h.y - max(h.z, 0.0) * 0.35 + max(-h.z, 0.0) * 1.3);
+            float hair = crop;
+            if (style == 1) {
+                // Falls over the shoulders, in locks, and ends unevenly.
+                float lock_ = sin(h.x * 74.0 + sin(h.y * 13.0 + h.x * 9.0) * 1.3);
+                float fall = saturate((0.12 - h.y) * 4.0);
+                hair = smin(sdBall(crown, float3(0.088, 0.104, 0.106)),
+                            sdBall(h - float3(0.0, -0.040 + 0.012 * lock_, 0.050),
+                                   float3(0.106, 0.205, 0.050)), 0.07)
+                     - lock_ * 0.0050 * fall;
+            } else if (style == 2) {
+                float swing = f.sway * 1.6;
+                hair = min(crop, sdLimb(h, float3(0, 0.170, 0.104), float3(-swing, 0.110, 0.148), 0.020, 0.032));
+                hair = smin(hair, sdLimb(h, float3(-swing, 0.110, 0.148),
+                                         float3(-swing * 3.0, -0.090, 0.122), 0.033, 0.012), 0.03);
+            } else if (style == 3) {
+                hair = smin(crop, sdBall(h - float3(0, 0.232, 0.050), float3(0.046, 0.042, 0.046)), 0.014);
+            } else if (style == 4) {
+                float3 k = h * 62.0;
+                hair = sdBall(h - float3(0, 0.140, 0.020), float3(0.122, 0.124, 0.122))
+                     + 0.0055 * sin(k.x) * sin(k.y) * sin(k.z);
+            } else if (style == 8) {
+                hair = smin(sdBall(crown, float3(0.092, 0.102, 0.104)),
+                            sdBall(h - float3(0, 0.045, 0.030), float3(0.098, 0.090, 0.082)), 0.05);
+            }
+            nearer(r, hair, M_HAIR);
+
+            if (style == 5 || style == 6) {
+                float dir = style == 5 ? -1.0 : 1.0;
+                float cap = max(sdBall(h - float3(0, 0.140, 0.006), float3(0.090, 0.104, 0.104)),
+                                0.140 - h.y);
+                float3 b = h - float3(0, 0.140 - 0.012, dir * 0.115);
+                float brim = max(length(b.xz * float2(1.0, 0.92)) - 0.078,
+                                 abs(b.y + b.x * b.x * 2.2) - 0.0045);
+                nearer(r, min(cap, brim), M_GEAR);
+            } else if (style == 7) {
+                nearer(r, max(sdBall(h - float3(0, 0.148, 0.012), float3(0.092, 0.112, 0.108)),
+                              0.110 - h.y), M_GEAR);
+            }
+            if (f.decks) {
+                nearer(r, sdBall(hm - float3(0.088, 0.100, 0.0), float3(0.022, 0.042, 0.038)), M_GEAR);
+                float band = length(float2(length(h.xy - float2(0, 0.115)) - 0.104, h.z)) - 0.010;
+                nearer(r, max(band, 0.115 - h.y), M_GEAR);
+            }
+            }
+
+            if (f.top == 2) {
+                // The hood, lying on the back of the neck.
+                nearer(r, smin(cloth, sdBall(q - float3(0, 1.440, 0.080),
+                                             float3(0.118, 0.078, 0.056)), 0.035), M_CLOTH);
+            } else if (f.top == 3) {
+                float3 b = abs(q - float3(0, 1.225, 0.150)) - float3(0.092, 0.150, 0.034);
+                nearer(r, length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.030, M_GEAR);
+                nearer(r, max(max(body - 0.014, abs(ax - 0.100) - 0.017), 1.30 - q.y), M_GEAR);
+            }
+            if (f.phone) {
+                float3 c = q - float3(0, 1.862, -0.315);
+                float3 b = abs(c) - float3(0.080, 0.039, 0.004);
+                float d_ = length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.003;
+                nearer(r, d_, c.z > 0.003 && b.x < -0.004 && b.y < -0.004 ? M_PHONE : M_GEAR);
+            }
+            if (f.cup) {
+                float3 c = q - f.H[0] - float3(-0.01, 0.075, -0.02);
+                nearer(r, max(length(c.xz) - 0.038 - c.y * 0.10, abs(c.y) - 0.062), M_GEAR);
+            }
+            return r;
+        }
+
+        /// The sheet. Direction the surface faces in x and y, coverage, material,
+        /// all multiplied by coverage so that it filters cleanly.
+        fragment float4 msPeople(VSOut in [[stage_in]],
+                                 constant Uniforms &u [[buffer(0)]],
+                                 constant Data &d [[buffer(1)]])
+        {
+            float2 g = in.uv * float2(CAST_X, CAST_Y);
+            int id = int(g.y) * CAST_X + int(g.x);
+            float2 at = fract(g);
+            float2 xy = float2(mix(CELL_LO.x, CELL_HI.x, at.x), mix(CELL_HI.y, CELL_LO.y, at.y));
+            float texel = (CELL_HI.x - CELL_LO.x) * fwidth(g.x);
+            if (abs(xy.x) > 0.5 - texel * 2.0) { return float4(0.0); }
+
+            Figure f = figure(id, d);
+            // Looking slightly down on them, more so on the ones close by.
+            float tilt = id < CLOSE_UPS ? 0.20 : 0.075;
+            float3 rd = float3(0.0, -sin(tilt), -cos(tilt));
+            float3 ro = float3(xy, 0.0) - rd * 0.42;
+
+            // Two thirds of a cell is empty. Ask a stick figure first, so that
+            // only pixels near the person pay for the person.
+            float2 lean = float2(f.sway * smoothstep(0.7, 1.7, xy.y), 0.0);
+            float2 o2 = xy - lean;
+            float near = min(length(max(abs(o2 - float2(0, 1.10)) - float2(f.wide * 0.9, 0.36), 0.0)) - 0.09,
+                             length(max(abs(o2 - float2(0, 1.60)) - float2(0.05, 0.13), 0.0)) - 0.14);
+            for (int i = 0; i < 2; ++i) {
+                float3 a = f.S[i], b = f.E[i], w = f.H[i];
+                float3 tip = w + normalize(w - b) * 0.12;
+                a.xz = turn(a.xz, -f.yaw); b.xz = turn(b.xz, -f.yaw);
+                w.xz = turn(w.xz, -f.yaw); tip.xz = turn(tip.xz, -f.yaw);
+                // Seen along the ray: what is further forward sits higher.
+                float3 A = float3(a.x, a.y - a.z * tan(tilt), 0), B = float3(b.x, b.y - b.z * tan(tilt), 0);
+                float3 W = float3(w.x, w.y - w.z * tan(tilt), 0), Q = float3(tip.x, tip.y - tip.z * tan(tilt), 0);
+                float3 P0 = float3(o2, 0);
+                near = min(near, min(sdLimb(P0, A, B, 0.085, 0.080), sdLimb(P0, B, W, 0.080, 0.075)));
+                near = min(near, sdLimb(P0, W, Q, 0.085, 0.085) - (f.phone || f.cup ? 0.08 : 0.0));
+            }
+            if (near > 0.0) { return float4(0.0); }
+
+            float t = 0.0, closest = 1.0, tc = 0.0, m = 0.0;
+            bool hit = false;
+            for (int i = 0; i < 26; ++i) {
+                float2 r = sdPerson(ro + rd * t, f);
+                float s = r.x;
+                if (s < closest) { closest = s; tc = t; m = r.y; }
+                if (s < texel * 0.45) { hit = true; break; }
+                t += s * 0.95;
+                if (t > 0.95) { break; }
+            }
+            float cov = hit ? 1.0 : saturate(1.0 - closest / (texel * 1.1));
+            if (cov <= 0.0) { return float4(0.0); }
+
+            float3 p = ro + rd * tc;
+            const float2 e = float2(0.003, 0.0);
+            float3 n = normalize(float3(sdPerson(p + e.xyy, f).x, sdPerson(p + e.yxy, f).x,
+                                        sdPerson(p + e.yyx, f).x) - closest);
+            // Folds in the cloth, pulling from the shoulders and gathering at
+            // the waist, and strands in the hair.
+            float s0 = float(id) * 17.0;
+            if (abs(m) < 0.5) {
+                float3 k = float3(p.x * 11.0 + p.y * 5.0, p.y * 9.0 - abs(p.x) * 12.0, s0);
+                float a0 = vnoise(k), ax_ = vnoise(k + float3(0.35, 0, 0)), ay = vnoise(k + float3(0, 0.35, 0));
+                n = normalize(n + float3(a0 - ax_, a0 - ay, 0.0) * 1.15);
+            } else if (m == M_HAIR) {
+                float a0 = vnoise(float3(p.x * 150.0, p.y * 9.0, s0)) - 0.5;
+                n = normalize(n + float3(a0 * 0.85, a0 * 0.30, 0.0));
+            }
+            return float4(n.xy, 1.0, m) * cov;
+        }
+
+        /// One person, sampled where a ray crosses the plane they stand on.
+        /// `q` is in their own metres. Coverage comes back in z.
+        static inline float4 castAt(texture2d<float> cast, int id, float2 q)
+        {
+            if (abs(q.x) >= 0.497 || q.y > CELL_HI.y - 0.003) { return float4(0.0); }
+            constexpr sampler s(filter::linear, address::clamp_to_edge);
+            // Below the sheet there is only more of the same person, and no
+            // light: nobody sees the ground through a festival crowd.
+            float2 at = float2(q.x - CELL_LO.x, (CELL_HI.y - max(q.y, CELL_LO.y + 0.006))
+                                              / (CELL_HI.y - CELL_LO.y));
+            float2 cell = float2(id % CAST_X, id / CAST_X);
+            float4 c = cast.sample(s, (cell + at) / float2(CAST_X, CAST_Y), level(0.0));
+            if (c.z < 0.004) { return float4(0.0); }
+            return float4(c.xy / c.z, saturate(c.z), c.w / c.z);
         }
         """
     }
@@ -1130,7 +1430,7 @@ extension MainstageScene {
                 return e * 0.035 * (0.6 + 0.4 * sin(p.x * 14.0));
             }
             // Ground: trodden grass and matting.
-            return e * 0.06 * (0.6 + 0.8 * vnoise(p * 3.0));
+            return e * 0.06 * (0.6 + 0.8 * vnoise(p * 3.0)) * (p.z > -5.8 ? 0.12 : 1.0);
         }
 
         /// Flat things that face the audience, drawn as coverage: lamps, tubes.
@@ -1214,75 +1514,107 @@ extension MainstageScene {
             }
         }
 
-        static inline float3 shadePerson(thread const Body &b, float3 p, float4 who,
-                                         float3 rig, float toStage, float foot,
-                                         constant Data &d)
+        /// Lights one person. `c` is what the sheet says is there: direction,
+        /// coverage, material. `q` is the place on them, in their own metres.
+        static inline float3 shadePerson(float4 c, float2 q, float3 p, float4 who,
+                                         float3 rig, float toStage, float phoneY, constant Data &d)
         {
-            // The outline doubles as a rounded surface: at the edge it has
-            // turned fully sideways, and further in it faces the camera.
-            float e = saturate(1.0 + b.d / 0.060);
+            float3 n = float3(c.xy, sqrt(max(1.0 - dot(c.xy, c.xy), 0.0)));
+            float gear = saturate(-1.0 - c.w);
+            float hair = saturate(1.0 - abs(c.w + 1.0));
+            float skin = saturate(1.0 - abs(c.w - 1.0));
+            float phone = saturate(c.w - 1.0);
+            float cloth = saturate(1.0 - abs(c.w));
 
-            // Festival wardrobe: mostly black, some faded, the odd white tee.
-            float3 dye = mix(float3(0.030), float3(who.x, who.z, who.y) * 0.10 + 0.02,
-                             step(0.50, who.w));
-            dye = mix(dye, float3(0.20), step(0.92, who.w));
-            float3 albedo = b.mat < 0.5 ? dye
-                          : b.mat < 1.5 ? float3(0.020, 0.015, 0.012)
-                          : mix(float3(0.060, 0.032, 0.020), float3(0.26, 0.155, 0.105), who.y);
-            // Creases and hair, while they are big enough to see.
-            float detail = smoothstep(0.020, 0.006, foot);
-            if (detail > 0.0) {
-                float3 at = b.mat > 0.5 && b.mat < 1.5 ? float3(90.0, 14.0, 1.0)
-                                                       : float3(16.0, 9.0, 1.0);
-                albedo *= mix(1.0, 0.45 + 1.1 * vnoise(p * at + who.x * 40.0), detail);
+            // Festival wardrobe: a lot of black, washed-out colour, some white.
+            float3 hue = 0.5 + 0.5 * cos(6.2832 * (who.x + float3(0.0, 0.33, 0.67)));
+            float3 dye = who.w < 0.56 ? float3(0.010 + 0.022 * who.y)
+                       : who.w < 0.70 ? float3(0.050, 0.062, 0.095) * (0.4 + who.y)
+                       : who.w < 0.88 ? mix(float3(0.075), hue * 0.15, 0.55)
+                                      : float3(0.30, 0.29, 0.27);
+            // Some of them wear stripes, some a print across the back.
+            float odd = fract(who.y * 7.0 + who.x * 3.0);
+            if (odd < 0.07) {
+                dye *= mix(1.0, 0.45, smoothstep(0.35, 0.45, abs(fract(q.y * 15.0) - 0.5) * 2.0));
+            } else if (odd < 0.24) {
+                // Tour dates: a heading, then centred lines of no particular text.
+                float2 b = q - float2(0.0, 1.34);
+                float line = floor(-b.y / 0.017);
+                float wide = line < 0.5 ? 0.075 : 0.030 + 0.034 * hash2(float2(line, who.x * 97.0));
+                float ink = step(0.0, line) * step(line, 8.5) * step(abs(b.x), wide)
+                          * step(fract(-b.y / 0.017), line < 0.5 ? 0.85 : 0.52)
+                          * step(0.28, vnoise(float3(b.x * 230.0, line * 7.0, who.x * 90.0)));
+                dye = mix(dye, float3(0.34) * (0.5 + 0.6 * hue), ink * 0.6);
             }
+            float3 locks = who.z < 0.60 ? float3(0.010, 0.008, 0.007)
+                         : who.z < 0.86 ? float3(0.036, 0.020, 0.011)
+                         : who.z < 0.97 ? float3(0.115, 0.074, 0.036)
+                                        : hue * 0.14;
+            float3 tone = mix(float3(0.055, 0.029, 0.018), float3(0.34, 0.205, 0.140),
+                              pow(fract(who.y * 3.7 + who.z), 0.8));
+            float3 kit = who.x < 0.55 ? float3(0.020) : mix(float3(0.13), hue * 0.17, 0.5);
+            float3 albedo = dye * cloth + locks * hair + tone * skin + kit * gear;
 
-            // The rig is overhead and in front of them, so it catches crowns,
-            // shoulders and raised hands and leaves their backs alone.
-            float crown = saturate(b.g.y) * e;
-            float3 c = albedo * rig * (0.10 + 0.90 * crown * crown);
+            // Everybody is standing in everybody else's shadow, from the
+            // shoulders down.
+            float open = mix(0.02, 1.0, smoothstep(0.95, 1.50, q.y));
 
-            // Light from the stage only reaches the camera where a body turns
-            // away from us, so it draws a line round the top and sides and
-            // leaves the back black. That line is the festival photograph.
-            // Width is in metres, but never thinner than a pixel, so the far
-            // rows keep a glint instead of losing it.
-            float rim = smoothstep(-0.013 - foot * 1.2, 0.0, b.d);
-            // Mostly along the tops: the stage is above them as well as beyond.
-            float top = saturate(b.g.y * 0.75 + 0.25);
-            float over = 0.05 + 0.95 * top * top;
-            float3 back = d.glow.xyz * 3.6
-                        + (d.colA.xyz + d.colB.xyz) * d.show.x * 0.13
-                        + float3(1.0, 0.58, 0.26) * d.show.w * 0.9
-                        + float3(0.8, 0.9, 1.0) * d.show.z * 0.3
-                        + rig * 0.12;
-            c += back * rim * over * toStage * (min(albedo, 0.16) + 0.060);
-            c += albedo * (d.glow.xyz + (d.colA.xyz + d.colB.xyz) * 0.02) * 0.10 * toStage;
+            // The rig: overhead, beyond them, coming down on crowns and arms.
+            float key = saturate(dot(n, float3(0.0, 0.86, -0.51)) * 0.85 + 0.15);
+            float3 light = rig * (0.015 + 1.20 * key * key) * open;
 
-            // Scanner lines landing on people: small, hard, saturated.
-            if (d.extra.w > 0.02) {
-                for (int i = LASER0; i < BEAMS; ++i) {
-                    float4 p0 = d.beam[i * 4];
-                    float3 v = p - p0.xyz;
-                    float s = dot(v, d.beam[i * 4 + 1].xyz);
-                    float off2 = dot(v, v) - s * s;
-                    float r = 0.020 + s * 0.0015;
-                    if (s > 0.0 && off2 < r * r * 9.0) {
-                        c += d.beam[i * 4 + 2].xyz * p0.w * exp(-off2 / (r * r)) * 4.0
-                           * (albedo + 0.1);
-                    }
+            // The stage: a wall of light they are facing and we are behind. It
+            // only gets to us round the edges of them, so it lives where the
+            // surface has nearly turned away, strongest where that is also up.
+            float3 stage = d.glow.xyz * 3.4
+                         + (d.colA.xyz + d.colB.xyz) * d.show.x * 0.17
+                         + float3(1.0, 0.58, 0.26) * d.show.w * 1.1
+                         + float3(0.8, 0.9, 1.0) * d.show.z * 0.35;
+            float edge = 1.0 - n.z;
+            float over = 0.22 + 0.78 * saturate(n.y * 0.75 + 0.35);
+            float rim = edge * edge * (0.35 + 0.65 * edge) * over;
+            // Hair lets light through, so it glows further in than cloth does.
+            float halo = edge * over * hair;
+            float round_ = saturate(n.y * 0.6 + 0.25) * 0.10;
+            light += stage * toStage * open * (rim * 2.6 + round_);
+
+            // The air is lit too, and it is all round them.
+            float3 air = (d.colA.xyz + d.colB.xyz) * (0.012 + d.show.x * 0.030)
+                       + d.glow.xyz * 0.12 + float3(0.006, 0.007, 0.010);
+            light += air * open * (0.26 + 0.34 * n.y);
+
+            float3 col = albedo * light;
+            // Sheen: damp skin, combed hair, the odd shiny jacket.
+            float gloss = skin * 0.050 + hair * 0.030 + gear * 0.035 + cloth * 0.010;
+            col += (stage * toStage * (rim * 2.8 + halo * 0.7) + rig * key * key * key * 0.6)
+                 * gloss * open;
+
+            if (phone > 0.01) {
+                // Showing the stage back to us: a bright strip of screen and rig
+                // between black sky and black crowd.
+                float strip = smoothstep(0.026, 0.006, abs(q.y - phoneY));
+                float beams = 0.5 + 0.5 * sin(q.x * 110.0 + q.y * 40.0 + who.x * 9.0);
+                float3 shot = float3(0.012, 0.014, 0.020)
+                    + strip * (d.glow.xyz * 2.4 + (d.colA.xyz * beams
+                               + d.colB.xyz * (1.0 - beams)) * (0.12 + d.show.x * 0.35));
+                col = mix(col, shot, phone);
+            }
+            return col;
+        }
+
+        /// Scanner lines landing on people: small, hard, saturated.
+        static inline float3 scannedAt(float3 p, constant Data &d)
+        {
+            float3 c = float3(0.0);
+            for (int i = LASER0; i < BEAMS; ++i) {
+                float4 p0 = d.beam[i * 4];
+                float3 v = p - p0.xyz;
+                float s = dot(v, d.beam[i * 4 + 1].xyz);
+                float off2 = dot(v, v) - s * s;
+                float r = 0.020 + s * 0.0015;
+                if (s > 0.0 && off2 < r * r * 9.0) {
+                    c += d.beam[i * 4 + 2].xyz * p0.w * exp(-off2 / (r * r));
                 }
-            }
-            if (b.mat > 2.5) {
-                // A phone, showing the stage back to us: a small bright strip of
-                // screen and rig between black sky and black crowd.
-                float2 v = b.g;
-                float strip = smoothstep(0.42, 0.10, abs(v.y - 0.05));
-                float beams = 0.5 + 0.5 * sin(v.x * 9.0 + v.y * 3.0 + who.x * 9.0);
-                c = float3(0.010, 0.012, 0.018)
-                  + strip * (d.glow.xyz * 3.0 + (d.colA.xyz * beams
-                             + d.colB.xyz * (1.0 - beams)) * (0.10 + d.show.x * 0.35));
-                c *= smoothstep(0.0, -0.006 - foot * 0.5, b.d);
             }
             return c;
         }
@@ -1311,11 +1643,89 @@ extension MainstageScene {
             return float4(e * 1.5, 1.0);
         }
 
+        /// The field, nearest row first: everybody a ray passes, composited
+        /// until nothing more would show. Inline, unlike `addStage`: out of line
+        /// this one costs 1.5 ms more, not less. Measured, not reasoned.
+        static inline void addCrowd(float3 ro, float3 rd, constant Data &d,
+                             texture2d<float> field, texture2d<float> cast,
+                             thread float3 &col, thread float &T, thread float &tFirst)
+        {
+            if (rd.z < -0.01) {
+                // Above everyone's reach at the barrier means above all of them.
+                float tEnd = (-6.1 - ro.z) / rd.z;
+                bool misses = rd.y > 0.0 && ro.y > 3.2;
+                float beats = d.extra.y;
+                float life = saturate(d.show.x * 1.5), wild = d.show.y;
+                int first = max(0, int(ceil((7.6 - (ro.z - 1.25)) / 0.76)));
+                for (int k = first; k < 18 && !misses && T > 0.02; ++k) {
+                    float z = 7.6 - float(k) * 0.76;
+                    float t = (z - ro.z) / rd.z;
+                    if (t <= 0.0 || t > tEnd + 0.1) { continue; }
+                    float3 p = ro + rd * t;
+                    if (p.y < 0.0) { break; }
+                    // Only some rows have anybody up on shoulders. The rest are
+                    // empty air above a raised hand.
+                    bool tall = k == 6 || k == 9 || k == 12 || k == 14 || k == 16;
+                    if (p.y > (tall ? 3.05 : 2.46)) { continue; }
+                    // Whoever's place this is, and whoever is next to them on
+                    // this side, since arms do not stay in their own column.
+                    const float pitch = 0.56;
+                    float row = float(k);
+                    float xr = p.x / pitch + hash2(float2(row, 7.0));
+                    float n0 = floor(xr);
+                    float n1 = fract(xr) > 0.5 ? n0 + 1.0 : n0 - 1.0;
+                    // Ease people in as the camera drifts through the rows, or
+                    // a whole line of backs would pop into frame.
+                    float ease = smoothstep(1.25, 2.1, ro.z - z);
+                    float toStage = 0.22 + 0.78 * smoothstep(8.5, -6.0, z);
+                    for (int j = 0; j < 2; ++j) {
+                        float n = j == 0 ? n0 : n1;
+                        float4 r = float4(hash2(float2(n, row)), hash2(float2(n + 71.0, row - 13.0)),
+                                          hash2(float2(n - 31.0, row + 5.0)),
+                                          hash2(float2(n + 11.0, row + 23.0)));
+                        float4 who = fract(r.zxyw * float4(5.0, 7.0, 11.0, 13.0));
+                        // A few gaps, because a full grid reads as a grid.
+                        if (r.w < 0.04) { continue; }
+                        float size = 0.915 + 0.15 * r.x;
+                        float beat = beats + (r.y - 0.5) * 0.16;
+                        // Knees on every beat; both feet off the ground, some of
+                        // them, once it drops.
+                        float bounce = abs(sin(beat * 3.14159265));
+                        float jump = life * (0.022 + step(0.45, r.z) * wild * 0.085);
+                        float2 q = float2((xr - n - 0.5) * pitch + (r.z - 0.5) * 0.17
+                                          + sin(beat * 1.5707963 + r.w * 6.2832) * 0.020 * life,
+                                          p.y - bounce * jump) / size;
+                        q.x *= r.y > 0.5 ? 1.0 : -1.0;
+                        int id = k < 9 ? int(r.w * 997.0) % CLOSE_UPS
+                                       : CLOSE_UPS + int(r.w * 997.0) % (DJ - CLOSE_UPS);
+                        // Now and then somebody is up on a friend's shoulders.
+                        int lift = r.x > 0.955 && tall ? 1 : 0;
+                        for (int up = lift; up >= 0; --up) {
+                            float2 at = up == 1 ? q - float2(0.0, 0.64) : q;
+                            if (up == 1 && at.y < 0.80) { continue; }
+                            int which = up == 1 ? 13 : id;
+                            float4 c = castAt(cast, which, at);
+                            float cov = c.z * ease;
+                            if (cov < 0.004) { continue; }
+                            float4 wear = up == 1 ? fract(who + 0.37) : who;
+                            // A blond crop is indistinguishable from no hair.
+                            if (HAIR[which] == 0) { wear.z *= 0.85; }
+                            col += shadePerson(c, at, p, wear, fieldLight(field, p), toStage,
+                                               k < 9 ? 1.926 : 1.886, d) * cov * T;
+                            T *= 1.0 - cov;
+                            if (T < 0.5) { tFirst = min(tFirst, t); }
+                        }
+                    }
+                }
+            }
+        }
+
         /// Everything solid, in linear light. Alpha is the distance to it.
         fragment float4 msSurface(VSOut in [[stage_in]],
                                   constant Uniforms &u [[buffer(0)]],
                                   constant Data &d [[buffer(1)]],
-                                  texture2d<float> field [[texture(0)]])
+                                  texture2d<float> field [[texture(0)]],
+                                  texture2d<float> cast [[texture(1)]])
         {
             float3 rd = viewRay(in.uv, u, d);
             // Axis-parallel rays put infinities in the slab tests.
@@ -1325,41 +1735,21 @@ extension MainstageScene {
             float px = 2.0 / (u.resolution.y * FOCAL);
 
             Hit h; h.t = BIG; h.n = float3(0); h.q = float3(0); h.kind = 0; h.id = 0.0;
-            addStage(ro, rd, d, h);
-
             float3 col = float3(0.0);
             float T = 1.0;
-            float tFirst = h.t;
+            float tFirst = BIG;
 
-            // --- the crowd, nearest first ------------------------------------
-            float hands = d.extra.x, bob = d.extra.y;
-            if (rd.z < -0.01) {
-                // Above everyone's reach at the barrier means above all of them.
-                float tEnd = (-6.1 - ro.z) / rd.z;
-                bool misses = rd.y > 0.0 && ro.y > 3.2;
-                int first = max(0, int(ceil((7.6 - (ro.z - 1.25)) / 0.76)));
-                for (int k = first; k < 18 && !misses && T > 0.01; ++k) {
-                    float z = 7.6 - float(k) * 0.76;
-                    float t = (z - ro.z) / rd.z;
-                    if (t <= 0.0 || t >= h.t || t > tEnd + 0.1) { continue; }
-                    float3 p = ro + rd * t;
-                    if (p.y < 0.0) { break; }
-                    if (p.y > 3.2) { if (rd.y >= 0.0) { break; } continue; }
-                    float4 who;
-                    Body b = person(p.xy, float(k), bob, hands, who);
-                    // Focus is on the stage, so the nearest people are soft.
-                    float soft = px * t * 0.75 + 0.016 * saturate((4.5 - t) / 3.5);
-                    float cov = smoothstep(soft, -soft, b.d);
-                    // Ease people in as the camera drifts through the rows,
-                    // or a whole line of backs would pop into frame.
-                    cov *= smoothstep(1.25, 2.1, ro.z - z);
-                    if (cov < 0.004) { continue; }
-                    float toStage = 0.10 + 0.90 * smoothstep(8.5, -6.0, z);
-                    col += shadePerson(b, p, who, fieldLight(field, p), toStage, px * t, d)
-                         * cov * T;
-                    T *= 1.0 - cov;
-                    if (T < 0.5) { tFirst = min(tFirst, t); }
-                }
+            // The crowd first. It stands in front of everything else, and where
+            // it fills a pixel nothing behind it needs working out at all.
+            addCrowd(ro, rd, d, field, cast, col, T, tFirst);
+            if (T < 0.02) { T = 0.0; } else {
+                addStage(ro, rd, d, h);
+                tFirst = min(tFirst, h.t);
+            }
+
+            // Lasers once, on whoever is in front, not once for each of them.
+            if (d.extra.w > 0.02 && T < 0.5) {
+                col += scannedAt(ro + rd * tFirst, d) * 0.60 * (1.0 - T);
             }
 
             // --- steel -------------------------------------------------------
@@ -1414,31 +1804,13 @@ extension MainstageScene {
                 float t = (-14.45 - ro.z) / rd.z;
                 float3 p = ro + rd * t;
                 if (t > 0.0 && t < h.t && abs(p.x) < 0.8 && p.y > 2.8 && p.y < 5.4) {
-                    float w = d.extra.y;
-                    float2 q = float2(p.x, p.y - 2.8 + abs(sin(w)) * 0.03);
-                    q.x -= sin(w * 0.5) * 0.03;
-                    Body b; b.d = 9.0; b.g = float2(0, 1); b.mat = 0.0;
-                    limb(q, float2(0, 0.6), float2(0, 1.28), 0.170, 0.0, b);
-                    limb(q, float2(-0.13, 1.37), float2(0.13, 1.37), 0.080, 0.0, b);
-                    limb(q, float2(0, 1.42), float2(0, 1.50), 0.055, 2.0, b);
-                    ball(q, float2(0.01, 1.63), float2(0.86, 1.08), 0.108, 1.0, b);
-                    limb(q, float2(-0.105, 1.63), float2(-0.105, 1.66), 0.036, 0.0, b);
-                    limb(q, float2(0.125, 1.63), float2(0.125, 1.66), 0.036, 0.0, b);
-                    limb(q, float2(-0.18, 1.35), float2(-0.33, 1.08), 0.050, 0.0, b);
-                    limb(q, float2(-0.33, 1.08), float2(-0.16, 1.00), 0.040, 2.0, b);
-                    // One hand on the mixer; the other goes up with the drop.
-                    float r = d.show.y;
-                    float2 el = mix(float2(0.33, 1.08), float2(0.31, 1.58), r);
-                    float2 ha = mix(float2(0.18, 1.00),
-                                    float2(0.27 + sin(w) * 0.05, 1.88), r);
-                    limb(q, float2(0.18, 1.35), el, 0.050, 0.0, b);
-                    limb(q, el, ha, 0.040, 2.0, b);
-                    float cov = saturate(0.5 - b.d / (px * t));
-                    if (cov > 0.004) {
-                        float4 who = float4(0.2, 0.6, 0.2, 0.1);
+                    float2 q = float2(p.x, p.y - 2.76) / 1.04;
+                    float4 c = castAt(cast, DJ, q);
+                    if (c.z > 0.004) {
                         float3 rig = (d.colB.xyz * (0.3 + d.show.x) + 0.25) * d.wall.w;
-                        col += shadePerson(b, p, who, rig, 1.3, px * t, d) * cov * T;
-                        T *= 1.0 - cov;
+                        col += shadePerson(c, q, p, float4(0.2, 0.6, 0.2, 0.1), rig, 1.3, 0.0, d)
+                             * c.z * T;
+                        T *= 1.0 - c.z;
                         if (T < 0.5) { tFirst = min(tFirst, t); }
                     }
                 }
@@ -1519,7 +1891,7 @@ extension MainstageScene {
         fragment float4 msVolume(VSOut in [[stage_in]],
                                  constant Uniforms &u [[buffer(0)]],
                                  constant Data &d [[buffer(1)]],
-                                 texture2d<float> surface [[texture(1)]])
+                                 texture2d<float> surface [[texture(2)]])
         {
             float3 rd = viewRay(in.uv, u, d);
             float3 ro = d.camPos.xyz;
@@ -1665,8 +2037,8 @@ extension MainstageScene {
         fragment float4 msComposite(VSOut in [[stage_in]],
                                     constant Uniforms &u [[buffer(0)]],
                                     constant Data &d [[buffer(1)]],
-                                    texture2d<float> surface [[texture(1)]],
-                                    texture2d<float> volume [[texture(2)]])
+                                    texture2d<float> surface [[texture(2)]],
+                                    texture2d<float> volume [[texture(3)]])
         {
             uint2 at = uint2(in.position.xy);
             float4 s = surface.read(at);
@@ -1720,15 +2092,13 @@ extension MainstageScene {
             for (int i = 0; i < MOVERS; ++i) {
                 float4 p0 = d.beam[i * 4];
                 if (p0.w < 0.02) { continue; }
-                float3 dir = d.beam[i * 4 + 1].xyz;
-                float3 rel = p0.xyz + dir * 0.26 - ro;
-                float z = dot(rel, d.camFwd.xyz);
-                if (z < 0.5) { continue; }
-                float2 c = float2(dot(rel, d.camRight.xyz), dot(rel, d.camUp.xyz))
-                         * FOCAL / z;
+                // Where the lens is on screen, worked out once by the scene.
+                float2 c = d.beam[i * 4 + 3].zw;
                 float2 q = ndc - c;
                 float r2 = dot(q, q);
                 if (r2 > 0.055) { continue; }
+                float3 dir = d.beam[i * 4 + 1].xyz;
+                float3 rel = p0.xyz + dir * 0.26 - ro;
                 float dist = length(rel);
                 float facing = saturate(dot(dir, -rel / dist));
                 float into = pow(facing, 24.0);
@@ -1830,12 +2200,12 @@ extension MainstageScene {
         fragment float4 veloFragment(VSOut in [[stage_in]],
                                      constant Uniforms &u [[buffer(0)]],
                                      constant Data &d [[buffer(1)]],
-                                     texture2d<float> scene [[texture(3)]],
-                                     texture2d<float> b0 [[texture(4)]],
-                                     texture2d<float> b1 [[texture(5)]],
-                                     texture2d<float> b2 [[texture(6)]],
-                                     texture2d<float> b3 [[texture(7)]],
-                                     texture2d<float> b4 [[texture(8)]])
+                                     texture2d<float> scene [[texture(4)]],
+                                     texture2d<float> b0 [[texture(5)]],
+                                     texture2d<float> b1 [[texture(6)]],
+                                     texture2d<float> b2 [[texture(7)]],
+                                     texture2d<float> b3 [[texture(8)]],
+                                     texture2d<float> b4 [[texture(9)]])
         {
             float3 col = antialias(scene, in.uv);
             float3 bloom = bicubic(b0, in.uv) * 0.30 + bicubic(b1, in.uv) * 0.26

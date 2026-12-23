@@ -35,6 +35,9 @@ final class MainstageScene: VeloScene {
 
     let name = "Mainstage"
 
+    /// Focal length, in half picture heights. A normal lens, a little long.
+    static let focal: Float = 1.963
+
     // MARK: Rig
 
     /// Four groups of eight: front truss, mid truss, deck, tower ladders.
@@ -56,6 +59,7 @@ final class MainstageScene: VeloScene {
 
     let passes: [ScenePass] = [
         ScenePass(fragment: "msField", scale: 0.125),
+        ScenePass(fragment: "msPeople", scale: 0.45, alternates: true),
         ScenePass(fragment: "msSurface"),
         ScenePass(fragment: "msVolume", scale: 0.5),
         ScenePass(fragment: "msComposite"),
@@ -129,7 +133,7 @@ final class MainstageScene: VeloScene {
     private var blinder: Float = 0
     private var handsUp: Float = 0
     private var co2: Float = 0
-    private var crowdBob: Float = 0
+    private var crowdBeat: Float = 0
 
     private var weight = [Float](repeating: 0, count: looks)
     private var wantLook = 0
@@ -320,7 +324,13 @@ final class MainstageScene: VeloScene {
         blinder += (wantBlind - blinder) * min(dt * (wantBlind > blinder ? 14 : 3.2), 1)
 
         handsUp += (smoothstep(0.30, 0.72, dropness) - handsUp) * min(dt * 1.1, 1)
-        crowdBob += dt * (1.4 + energy * 2.2)
+        // The crowd's own count of the beat. It runs at the tempo and leans
+        // toward the grid, because a detected beat arrives as a jump and a
+        // field of people cannot.
+        crowdBeat += dt / max(beatPeriod, 0.15)
+        let behind = Float(beatIndex) + beatPhase - crowdBeat
+        crowdBeat += (behind - behind.rounded()) * min(dt * 5, 1)
+        if crowdBeat > 1024 { crowdBeat -= 1024 }
 
         // CO2 fires as a drop lands and on each phrase after it. Constant jets
         // are fog; the point is that they stop.
@@ -346,7 +356,7 @@ final class MainstageScene: VeloScene {
         camAngle += dt * 0.055
         let x = sin(camAngle) * 4.4
         let z = 9.4 + cos(camAngle * 0.73) * 2.4
-        let bob = sin(crowdBob * 2.0) * 0.035 * (0.4 + dropness)
+        let bob = sin(crowdBeat * .pi) * 0.030 * (0.4 + dropness)
         camPos = SIMD3(x, 2.98 + sin(camAngle * 0.51) * 0.24 + bob, z)
         let target = SIMD3<Float>(x * 0.25, 6.35, -14)
         camFwd = simd_normalize(target - camPos)
@@ -528,6 +538,15 @@ final class MainstageScene: VeloScene {
         return t * t * (3 - 2 * t)
     }
 
+    /// Where a point lands on screen, in units of half the picture's height.
+    private func onScreen(_ p: SIMD3<Float>) -> SIMD2<Float> {
+        let rel = p - camPos
+        let depth = simd_dot(rel, camFwd)
+        guard depth > 0.5 else { return Self.offScreen }
+        return SIMD2(simd_dot(rel, camRight), simd_dot(rel, camUp)) * (Self.focal / depth)
+    }
+    private static let offScreen = SIMD2<Float>(repeating: 99)
+
     // MARK: - Upload
 
     func writeData(into pointer: UnsafeMutableRawPointer) {
@@ -546,16 +565,17 @@ final class MainstageScene: VeloScene {
         put(SIMD3(gate.presence, gate.level[0], gate.level[2]), gate.level[3])
         put(SIMD3(pulse, haze, beatPhase), Float(beatIndex % 4096))
         put(SIMD3(energy, dropness, strobe), blinder)
-        put(SIMD3(handsUp, crowdBob, co2), laserFire)
+        put(SIMD3(handsUp, crowdBeat, co2), laserFire)
         put(SIMD3(Float(wallFrom), Float(wallTo), wallMix), wallLevel)
         put(colourA, 0)
         put(colourB, 0)
         put(wallGlow, 0)
-        for b in beam {
+        for (i, b) in beam.enumerated() {
             put(b.pivot, b.intensity)
             put(b.dir, b.spread)
             put(b.colour, b.radius)
-            put(SIMD3(b.length, b.gobo, 0), 0)
+            let lens = i < Self.movers ? onScreen(b.pivot + b.dir * 0.26) : Self.offScreen
+            put(SIMD3(b.length, b.gobo, lens.x), lens.y)
         }
         for i in 0..<Self.spectrumBins { f[o + i] = columns.level[i] }
     }
