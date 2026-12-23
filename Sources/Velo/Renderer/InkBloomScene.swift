@@ -63,8 +63,8 @@ final class InkBloomScene: VeloScene {
     private var gate = BandGate()
     private var accumulator: Float = 0
     private var clock: Float = 0
+    private var kicks = KickFollower()
     private var beatKick: Float = 0
-    private var lastBeat = 0
 
     private var field: MTLBuffer?
     var historyBuffer: MTLBuffer? { field }
@@ -87,10 +87,8 @@ final class InkBloomScene: VeloScene {
         gate.update(bands: audio.currentBands(), dt: dt)
         clock += dt
 
-        let bus = BeatBus.current
-        if BeatBus.showBeatsOnVisuals, bus.beatCount != lastBeat { beatKick = 1 }
-        lastBeat = bus.beatCount
-        beatKick = max(0, beatKick - dt * 2.2)
+        kicks.update(bands: audio.currentBands(), open: gate.level[0] > 0.05, dt: dt)
+        beatKick = BeatBus.showBeatsOnVisuals ? kicks.swell : 0
 
         accumulator = min(accumulator + dt, Self.step * 4)
         while accumulator >= Self.step {
@@ -142,8 +140,10 @@ final class InkBloomScene: VeloScene {
             let drift = sin(phase) * 0.34 + sin(phase * 0.63 + 1.1) * 0.14
             // Alternate sides, so the two walls do not pulse in unison.
             let leftSide = slot % 2 == 0
-            let jc = Int((0.5 + drift * 0.92) * Float(Self.ny - 10)) + 5
-            let ic = leftSide ? 4 : Self.nx - 3
+            let jc = Int((0.5 + drift * 0.66) * Float(Self.ny - 10)) + 5
+            // On the wall itself, so a plume enters the shot already moving
+            // rather than appearing just inside it.
+            let ic = leftSide ? 1 : Self.nx
             // Bass is a wide slow plume; treble a narrow fast one. That mapping
             // is what makes the low end read as weight and the top end as spray.
             let radius = 7 - slot
@@ -167,11 +167,15 @@ final class InkBloomScene: VeloScene {
                 guard d2 <= r2 else { continue }
                 let falloff = 1 - d2 / r2
                 let k = Self.index(i, j)
-                ink[k] = min(ink[k] + density * falloff * dt * 8, 1.4)
-                u[k] += push * falloff * dt * 34
+                ink[k] = min(ink[k] + density * falloff * dt * 3.6, 1.0)
+                // Toward a speed, not a shove every step. Shoving had no limit,
+                // so in a loud passage the jets outran the grid: the ink moved
+                // several cells a step, which printed each step as a rib, and
+                // it went straight across the frame and over whoever was in it.
+                u[k] += (push * 0.95 - u[k]) * falloff * min(dt * 12, 1)
                 // A little vertical scatter, or every plume is a flat jet.
                 let tilt = sin(clock * 0.7 + Float(slot) * 2.1 + Float(dj) * 0.3)
-                v[k] += tilt * falloff * dt * 15
+                v[k] += tilt * falloff * dt * 7
             }
         }
     }
@@ -404,6 +408,7 @@ final class InkBloomScene: VeloScene {
         """
         \(Self.shaderPreamble)
         \(Self.fullscreenVertexShader)
+        \(OverlayShaders.common)
 
         constant int NX = \(Self.nx);
         constant int NY = \(Self.ny);
@@ -412,28 +417,49 @@ final class InkBloomScene: VeloScene {
 
         struct Cell { float ink; float speed; };
 
-        /// Bilinear read of the solver's grid. The grid is coarse on purpose —
-        /// the fluid does not need to be per-pixel to look right, and the cost
-        /// of the solver is quadratic in resolution — so the interpolation here
-        /// is what turns 9216 cells into something that reads as continuous.
-        static inline Cell fetchInk(device const float2 *grid, float2 g) {
-            float2 c = clamp(g, float2(0.0), float2(NX - 1, NY - 1));
-            int i0 = int(c.x), j0 = int(c.y);
-            int i1 = min(i0 + 1, NX - 1), j1 = min(j0 + 1, NY - 1);
-            float fx = c.x - float(i0), fy = c.y - float(j0);
-            // Hermite the interpolation fractions. Bilinear is C0: its
-            // derivative jumps at every cell boundary, and on a grid this
-            // coarse that shows up as stair-stepped facets along any sharp
-            // front. Smoothstepping the fractions makes the reconstruction C1
-            // for the cost of two multiplies.
-            fx = fx * fx * (3.0 - 2.0 * fx);
-            fy = fy * fy * (3.0 - 2.0 * fy);
-            float2 a = mix(grid[j0 * NX + i0], grid[j0 * NX + i1], fx);
-            float2 b = mix(grid[j1 * NX + i0], grid[j1 * NX + i1], fx);
-            float2 r = mix(a, b, fy);
+        /// Cubic B-spline weights, and their slopes.
+        static inline float4 spline(float t) {
+            float r = 1.0 - t, t2 = t * t, t3 = t2 * t;
+            return float4(r * r * r, 3.0 * t3 - 6.0 * t2 + 4.0,
+                          -3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0, t3) / 6.0;
+        }
+        static inline float4 splineSlope(float t) {
+            float r = 1.0 - t;
+            return float4(-r * r, 3.0 * t * t - 4.0 * t,
+                          -3.0 * t * t + 2.0 * t + 1.0, t * t) * 0.5;
+        }
+
+        /// Smooth read of the solver's grid, with its gradient.
+        ///
+        /// The grid is coarse on purpose, because the cost of the solver is
+        /// quadratic in resolution, so this is what turns 9216 cells into
+        /// something continuous. It used to be bilinear with smoothstepped
+        /// fractions. That has no kinks, but it flattens the middle of every
+        /// cell, and at 4K a cell is thirty pixels wide: sharp ink came out as
+        /// a staircase of squares. A cubic B-spline has no preferred spot in
+        /// the cell, and its slope comes out of the same sixteen reads.
+        static inline Cell fetchInk(device const float2 *grid, float2 g,
+                                    thread float2 &slope) {
+            float2 base = floor(g), f = g - base;
+            float4 wx = spline(f.x), wy = spline(f.y);
+            float4 sx = splineSlope(f.x), sy = splineSlope(f.y);
+            float2 sum = float2(0.0);
+            slope = float2(0.0);
+            for (int j = 0; j < 4; j++) {
+                int row = clamp(int(base.y) + j - 1, 0, NY - 1) * NX;
+                float2 across = float2(0.0);
+                float lean = 0.0;
+                for (int i = 0; i < 4; i++) {
+                    float2 v = grid[row + clamp(int(base.x) + i - 1, 0, NX - 1)];
+                    across += v * wx[i];
+                    lean += v.x * sx[i];
+                }
+                sum += across * wy[j];
+                slope += float2(lean * wy[j], across.x * sy[j]);
+            }
             Cell out;
-            out.ink = r.x;
-            out.speed = r.y;
+            out.ink = sum.x;
+            out.speed = sum.y;
             return out;
         }
 
@@ -445,16 +471,13 @@ final class InkBloomScene: VeloScene {
             float2 uv = float2(vs.position.x, u.resolution.y - vs.position.y) / u.resolution;
             float2 g = float2(uv.x * float(NX - 1), uv.y * float(NY - 1));
 
-            Cell c = fetchInk(grid, g);
-            if (c.ink < 0.085) { return float4(0.0); }
+            float2 slope;
+            Cell c = fetchInk(grid, g, slope);
+            if (c.ink < 0.055) { return float4(0.0, 0.0, 0.0, 1.0); }
 
-            // A second, offset read gives the gradient, and the gradient is what
-            // the eye reads as an edge in smoke. Without it the ink is a soft
-            // blob; with it, it has skin.
-            float2 e = float2(1.1, 0.0);
-            float gx = fetchInk(grid, g + e.xy).ink - fetchInk(grid, g - e.xy).ink;
-            float gy = fetchInk(grid, g + e.yx).ink - fetchInk(grid, g - e.yx).ink;
-            float edge = clamp(length(float2(gx, gy)) * 1.6, 0.0, 1.0);
+            // The gradient is what the eye reads as an edge in smoke. Without it
+            // the ink is a soft blob; with it, it has skin.
+            float edge = clamp(length(slope) * 3.5, 0.0, 1.0);
 
             float dens = c.ink;
             float t = clamp(dens, 0.0, 1.4);
@@ -482,9 +505,11 @@ final class InkBloomScene: VeloScene {
             // pixel in the frame carried a faint navy wash. An overlay that
             // tints the entire shot is worse than useless. Below the knee is
             // black, and stays black.
-            float alpha = smoothstep(0.085, 0.72, dens);
-            col *= alpha * (0.50 + d.presence * 0.95) * (1.0 + d.kick * 0.45);
-            return float4(themeGrade(col, u) * u.dim, 1.0);
+            float alpha = smoothstep(0.055, 0.72, dens);
+            col *= alpha * (0.36 + d.presence * 0.50) * (1.0 + d.kick * 0.40);
+            float2 p = (uv - 0.5) * float2(u.resolution.x / max(u.resolution.y, 1.0), 1.0);
+            col *= mix(0.10, 1.0, clearOfMiddle(p, 0.16, 0.50));
+            return finishOverlay(col, vs.position.xy, 0.70, u);
         }
         """
     }

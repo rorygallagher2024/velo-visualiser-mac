@@ -514,9 +514,29 @@ Things to know before adding another:
   by random sampling in the full-size pass cost about the same and speckled.
 
 `BandGate` is a level, not an event. Under a steady kick its bass band sits at
-full, so anything wired to it stays on. Beamwork follows the kick itself, as bass
-rising past its own recent average, and sets its beat grid from that. The
-self-test's signal kicks 8 times a second and will not show the difference.
+full, so anything wired to it stays on. `KickFollower` watches for the kick
+itself, as bass rising past its own recent average. Beamwork sets its beat grid
+from it. The self-test's signal kicks 8 times a second and will not show the
+difference.
+
+## Overlays are judged over footage
+
+An overlay on black tells you very little. Laser Array, Prism Aura and Silk Smoke
+all looked fine there and covered half to all of a video. Screen a render over a
+picture of somebody at a booth before deciding anything, and measure how much of
+the middle of the frame is lit during a loud passage.
+
+`OverlayShaders` holds the rules that came out of that, and Laser Array, Silk
+Smoke, Prism Aura, Cyber Horizon and Ink Bloom use it:
+
+* `clearOfMiddle` keeps light off the person.
+* `finishOverlay` limits by the strongest channel, so overlaps keep their colour
+  instead of clipping to white, and dithers, because slow dark gradients band at
+  8 bits and a video encoder makes that worse. Black stays exactly black.
+* Beats use `KickFollower.swell`, not `value`, except on something like a laser
+  that really does snap on. A hard flash over footage reads as a fault.
+
+The other overlays have not been through this yet.
 
 ## Removed
 
