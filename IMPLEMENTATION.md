@@ -478,9 +478,10 @@ fragment in the same source at its own scale, each able to read the ones before
 it. `ScenePassGraph` owns the pipelines, textures and argument tables. A scene
 that declares none takes exactly the path it always did.
 
-Mainstage is the only user, because it needs what one pass cannot give: bloom,
-which is light from *other* pixels, and haze computed at half size and
-upsampled by depth.
+Mainstage and Beamwork use it, because they need what one pass cannot give:
+bloom, which is light from *other* pixels, and haze computed at half size and
+upsampled by depth. The equipment they share (truss, beams, lasers, the camera's
+bloom) is in `RigShaders`; each scene keeps only its own place.
 
 Things to know before adding another:
 
@@ -507,6 +508,15 @@ Things to know before adding another:
   cost, but the lens flares were projecting every lamp again for every pixel,
   and doing that once a frame in Swift helped more than most of the crowd work.
   With the crowd, Mainstage is around 15.5 ms at 4K on an M5 Pro.
+
+* A reflection wants its own small pass. Beamwork traces its hall again from
+  under the floor at a third size, then blurs a copy for damp concrete. Blurring
+  by random sampling in the full-size pass cost about the same and speckled.
+
+`BandGate` is a level, not an event. Under a steady kick its bass band sits at
+full, so anything wired to it stays on. Beamwork follows the kick itself, as bass
+rising past its own recent average, and sets its beat grid from that. The
+self-test's signal kicks 8 times a second and will not show the difference.
 
 ## Removed
 
