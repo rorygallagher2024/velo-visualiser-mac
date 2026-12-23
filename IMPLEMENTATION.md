@@ -527,7 +527,7 @@ picture of somebody at a booth before deciding anything, and measure how much of
 the middle of the frame is lit during a loud passage.
 
 `OverlayShaders` holds the rules that came out of that, and Laser Array, Silk
-Smoke, Prism Aura, Cyber Horizon and Ink Bloom use it:
+Smoke, Prism Aura, Cyber Horizon, Ink Bloom and the Chromatic pair use it:
 
 * `clearOfMiddle` keeps light off the person.
 * `finishOverlay` limits by the strongest channel, so overlaps keep their colour
@@ -536,7 +536,11 @@ Smoke, Prism Aura, Cyber Horizon and Ink Bloom use it:
 * Beats use `KickFollower.swell`, not `value`, except on something like a laser
   that really does snap on. A hard flash over footage reads as a fault.
 
-The other overlays have not been through this yet.
+The other overlays have not been through this yet. Deep Field and Prism Field
+are faint on purpose; leave them.
+
+Point sprites need their size caps scaled with the canvas. `ChromaticLens` had a
+flat 90 pixel cap, which made every large disc half the size at 4K.
 
 ## Removed
 
