@@ -3,7 +3,7 @@ import Metal
 
 /// "Murmuration" — a starling flock, simulated rather than drawn.
 ///
-/// Eighteen hundred birds each following the three rules a flock actually runs
+/// Fourteen hundred birds each following the three rules a flock actually runs
 /// on — keep your distance, match your neighbours' heading, drift toward the
 /// middle of them — and nothing else. The shapes that roll through it are not
 /// authored: they are what those rules do when the weights move, and the audio
@@ -18,11 +18,17 @@ import Metal
 /// conflict between separation and cohesion, and that only happens if the birds
 /// are actually there.
 ///
+/// **The flock keeps out of the middle.** This is an overlay, and there is a
+/// person there. Birds steer round an oval in the centre of the frame as they
+/// would round a building, and the flock as a whole follows a slow path past it,
+/// over the top from one side to the other. It is steering and not a mask, so
+/// the flock parts and flows round instead of vanishing.
+///
 /// **Neighbour queries are the whole cost.** Naively every bird asks every other
-/// bird, which is 3.2 million distance tests a frame and would not fit in the
+/// bird, which is two million distance tests a frame and would not fit in the
 /// budget. Instead the field is bucketed into a grid whose cell is exactly the
 /// perception radius, so a bird only ever examines the nine cells around it —
-/// about twenty birds rather than eighteen hundred. The bucketing itself is a
+/// about twenty birds rather than all of them. The bucketing itself is a
 /// counting sort, which is a single pass and no allocation.
 ///
 /// **The simulation runs on a fixed step.** Flocking is a feedback loop, and a
@@ -93,6 +99,9 @@ final class MurmurationScene: VeloScene {
     private let order = ScratchField<Int32>(birds)
 
     private var gate = BandGate()
+    private var kicks = KickFollower()
+    private var kickCount = 0
+    private var roam: Float = 2.6
     private var accumulator: Float = 0
     private var clock: Float = 0
 
@@ -102,7 +111,6 @@ final class MurmurationScene: VeloScene {
     private var frontLife: Float = 0
     private var frontX: Float = 0
     private var frontY: Float = 0
-    private var lastBeat = 0
 
     private var rng = Rng(seed: 0x5741_524D)
     private var pointBuffer: MTLBuffer?
@@ -140,14 +148,17 @@ final class MurmurationScene: VeloScene {
     }
 
     func update(audio: AudioEngine, dt: Float) {
-        gate.update(bands: audio.currentBands(), dt: dt)
+        let bands = audio.currentBands()
+        gate.update(bands: bands, dt: dt)
+        kicks.update(bands: bands, open: gate.level[0] > 0.05, dt: dt)
         clock += dt
 
-        let bus = BeatBus.current
-        if BeatBus.showBeatsOnVisuals, bus.beatCount != lastBeat, gate.level[0] > 0.25 {
-            fireFront()
+        // Every eighth kick. On every one the flock never has time to re-form,
+        // and it is the re-forming that is worth watching.
+        if kicks.landed, BeatBus.showBeatsOnVisuals {
+            kickCount += 1
+            if kickCount % 8 == 0 { fireFront() }
         }
-        lastBeat = bus.beatCount
 
         // Fixed-step integration, with a ceiling on catch-up so a stall does not
         // turn into a burst of steps that flings the flock apart.
@@ -164,12 +175,14 @@ final class MurmurationScene: VeloScene {
         f[0] = gate.presence
         f[1] = gate.level[3]
         f[2] = clock
-        f[3] = min(frontLife, 1)
+        f[3] = BeatBus.showBeatsOnVisuals ? kicks.swell : 0.3
     }
 
     private func fireFront() {
-        frontX = (rng.next() * 2 - 1) * Self.halfWidth * 0.7
-        frontY = (rng.next() * 2 - 1) * 0.7
+        // From inside the flock, so that it opens like a hand.
+        let i = Int(rng.next() * Float(Self.birds - 1))
+        frontX = px[i]
+        frontY = py[i]
         frontRadius = 0.05
         frontLife = 1
     }
@@ -233,7 +246,13 @@ final class MurmurationScene: VeloScene {
         for i in 0..<Self.birds { mx += px[i]; my += py[i] }
         mx /= Float(Self.birds)
         my /= Float(Self.birds)
-        let flockW: Float = 0.22 + mids * 1.15
+        let flockW: Float = 0.30 + mids * 0.75
+        // Where the flock is headed: back and forth over the person's head,
+        // dipping low at either side.
+        roam += dt * (0.11 + presence * 0.07)
+        let goalX = 1.22 * cos(roam)
+        let goalY = 0.62 * abs(sin(roam)) - 0.12 + 0.16 * sin(roam * 2.7)
+        let goalW: Float = 0.55
 
         let r2 = Self.perception * Self.perception
 
@@ -307,6 +326,23 @@ final class MurmurationScene: VeloScene {
 
             fx += (mx - x) * flockW
             fy += (my - y) * flockW
+            fx += (goalX - mx) * goalW
+            fy += (goalY - my) * goalW
+
+            // Round the middle. The turn begins well outside the oval, and part
+            // of it is sideways, so birds go past and do not bounce.
+            let ex = x / 0.62, ey = (y + 0.12) / 0.74
+            let e = sqrt(ex * ex + ey * ey) + 1e-4
+            if e < 1.45 {
+                let push = min(1.45 - e, 1) * 7.5
+                fx += ex / e * push
+                fy += ey / e * push
+            }
+            // And back from the edges, so the flock turns in the frame rather
+            // than leaving at the top and coming in at the bottom.
+            if y > 0.78 { fy -= (y - 0.78) * 16 }
+            if y < -0.80 { fy -= (y + 0.80) * 16 }
+            if abs(x) > 1.62 { fx -= (abs(x) - 1.62) * (x > 0 ? 12 : -12) }
 
             if frontLife > 0 {
                 let dx = x - frontX, dy = y - frontY
@@ -368,7 +404,7 @@ final class MurmurationScene: VeloScene {
         let p = pointBuffer.contents().bindMemory(
             to: Float.self, capacity: Self.points * 4)
         let presence = gate.presence
-        let bright = 0.06 + presence * 0.94
+        let bright = presence
         for i in 0..<Self.birds {
             // Colour by how crowded a bird is, with a little heading mixed in.
             //
@@ -400,9 +436,11 @@ final class MurmurationScene: VeloScene {
         """
         \(Self.shaderPreamble)
 
+        \(OverlayShaders.common)
+
         constant float HALF_W = \(Self.halfWidth);
 
-        struct Data { float presence; float treble; float clock; float front; };
+        struct Data { float presence; float treble; float clock; float swell; };
 
         struct VSOut {
             float4 position [[position]];
@@ -431,8 +469,9 @@ final class MurmurationScene: VeloScene {
             // World is y in [-1,1] and x in [-HALF_W, HALF_W]; dividing x by the
             // aspect is what keeps a turn circular rather than elliptical.
             out.position = float4(p.x / aspect, p.y, 0.0, 1.0);
-            out.size = mix(1.6, 4.2, p.z) * dpi;
-            out.bright = p.z;
+            out.size = mix(1.4, 3.3, p.z) * dpi;
+            // A bird that does cut the corner goes dim while it does.
+            out.bright = p.z * mix(0.12, 1.0, clearOfMiddle(p.xy * 0.5, 0.17, 0.34));
             out.hue = p.w;
             return out;
         }
@@ -456,11 +495,11 @@ final class MurmurationScene: VeloScene {
             // Treble lifts the whole field toward white, which is what makes
             // hats and air read as shimmer across the flock rather than as a
             // brightness pump.
-            col = mix(col, float3(1.0), d.treble * 0.35);
+            col = mix(col, float3(1.0), d.treble * 0.18);
 
             float e = vs.bright * glow;
-            col *= e * (1.0 + vs.bright * 1.8);
-            return float4(themeGrade(col, u) * u.dim, 1.0);
+            col *= e * (0.95 + d.swell * 0.55);
+            return finishOverlay(col, vs.position.xy, 0.80, u);
         }
         """
     }
