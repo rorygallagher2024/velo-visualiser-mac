@@ -1,144 +1,114 @@
 import Foundation
-import Metal
 
-/// "Silk Smoke" — Fluid Curl-Noise Streamlines for DJ Overlays.
+/// "Silk Smoke" — thin smoke along the floor and up the sides of the frame.
 ///
-/// Continuous, ultra-smooth ribbons of weightless silk vapour drifting and
-/// curling along the outer edges of the frame with soft Fresnel rim-lighting.
+/// The earlier version drew contour lines through a noise field, sixty percent
+/// of the frame deep, and the bass scaled how far the field was warped, so
+/// every kick threw the whole pattern somewhere else. It read as marble.
 ///
-/// Audio reactivity:
-/// - Sub-bass / Kick: Deepens vortex turbulence and swells outer smoke tendrils.
-/// - Midrange: Modulates flow velocity and ribbon separation.
-/// - Treble / Hi-hats: Weaves luminous, razor-thin filaments into smoke cores.
-/// - Silence / Breakdowns: Fades cleanly to black via BandGate.
+/// Smoke is soft, it has folds, and it is only visible where light catches it.
+/// So this is a density with two lights on it, one warm and one cool, and the
+/// music plays the lights. The smoke itself drifts at its own pace and is never
+/// pushed by a beat, which is most of what makes it look like smoke.
 final class SilkSmokeScene: VeloScene {
 
     let name = "Silk Smoke"
 
     private var gate = BandGate()
-
-    private var flowTime: Float = 0
-    private var turbulence: Float = 0
+    private var kicks = KickFollower()
+    private var drift: Float = 0
+    private var body: Float = 0
 
     func update(audio: AudioEngine, dt: Float) {
-        gate.update(bands: audio.currentBands(), dt: dt)
-
-        let lowBass = gate.level[0]
-        let midBass = gate.level[1]
-        let mids = gate.level[2]
-        let treble = gate.level[3]
-
-        // Smoothly integrated flow velocity
-        flowTime += dt * (0.20 + mids * 0.50 + lowBass * 0.30)
-        turbulence += dt * (0.15 + lowBass * 0.80 + midBass * 0.40 + treble * 0.30)
+        let bands = audio.currentBands()
+        gate.update(bands: bands, dt: dt)
+        kicks.update(bands: bands, open: gate.level[0] > 0.05, dt: dt)
+        drift += dt * (0.10 + gate.level[2] * 0.07)
+        // How much smoke there is follows the section, not the beat.
+        let want = gate.presence * (0.55 + gate.level[1] * 0.45)
+        body += (want - body) * min(dt * (want > body ? 1.6 : 0.9), 1)
     }
 
     func writeData(into pointer: UnsafeMutableRawPointer) {
-        let p = pointer.bindMemory(to: Float.self, capacity: 7)
-        p[0] = gate.level[0]   // lowBass
-        p[1] = gate.level[1]   // midBass
-        p[2] = gate.level[2]   // mids
-        p[3] = gate.level[3]   // treble
-        p[4] = gate.presence   // presence
-        p[5] = flowTime
-        p[6] = turbulence
+        let p = pointer.bindMemory(to: Float.self, capacity: 4)
+        p[0] = drift
+        p[1] = body
+        p[2] = BeatBus.showBeatsOnVisuals ? kicks.swell : 0.3
+        p[3] = gate.level[3]
     }
 
     var shaderSource: String {
         """
         \(Self.shaderPreamble)
-
-        struct SmokeData {
-            float lowBass;
-            float midBass;
-            float mids;
-            float treble;
-            float presence;
-            float flowTime;
-            float turbulence;
-        };
-
         \(Self.fullscreenVertexShader)
-        \(Self.rotation2D)
+        \(RigShaders.noise)
+        \(OverlayShaders.common)
 
-        static inline float hash21(float2 p) {
-            return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453123);
-        }
+        struct SmokeData { float drift; float body; float swell; float treble; };
 
-        static inline float noise(float2 p) {
-            float2 i = floor(p);
-            float2 f = fract(p);
-            float2 u = f * f * (3.0 - 2.0 * f);
-            return mix(mix(hash21(i + float2(0.0, 0.0)),
-                           hash21(i + float2(1.0, 0.0)), u.x),
-                       mix(hash21(i + float2(0.0, 1.0)),
-                           hash21(i + float2(1.0, 1.0)), u.x), u.y);
-        }
-
-        static inline float fbm(float2 p) {
-            float v = 0.0;
-            float a = 0.5;
-            float2 shift = float2(100.0);
-            for (int i = 0; i < 4; ++i) {
-                v += a * noise(p);
-                p = p * 2.0 + shift;
-                a *= 0.5;
-            }
-            return v;
-        }
+        static inline float fold(float n) { return 1.0 - abs(2.0 * n - 1.0); }
 
         fragment float4 veloFragment(VSOut in [[stage_in]],
                                      constant Uniforms &u [[buffer(0)]],
                                      constant SmokeData &s [[buffer(1)]])
         {
-            if (s.presence < 0.001) {
-                return float4(0.0);
-            }
-
+            if (s.body < 0.003) { return float4(0.0, 0.0, 0.0, 1.0); }
             float aspect = u.resolution.x / max(u.resolution.y, 1.0);
-            float2 uv = float2(in.position.x, u.resolution.y - in.position.y) / u.resolution;
-            float2 p = (uv - 0.5) * float2(aspect, 1.0);
+            float2 p = float2(in.position.x - 0.5 * u.resolution.x,
+                              0.5 * u.resolution.y - in.position.y) / u.resolution.y;
 
-            // Perimeter mask to keep the center open
-            float centerDist = length(p);
-            float edgeMask = smoothstep(0.20, 0.70, centerDist);
-            if (edgeMask < 0.001) {
-                return float4(0.0);
-            }
+            // Where smoke is allowed to be: a bank along the floor, thinning
+            // with height, and a column up each side.
+            float height = p.y + 0.5;
+            float side = smoothstep(0.42, 1.0, abs(p.x) / (0.5 * aspect));
+            float where = max(exp(-height * height * 9.0), side * exp(-height * 1.2));
+            where *= mix(0.12, 1.0, clearOfMiddle(p, 0.18, 0.48));
+            if (where < 0.004) { return float4(0.0, 0.0, 0.0, 1.0); }
 
-            // Domain warping with curl-like flow fields
-            float2 q = float2(
-                fbm(p * 1.8 + float2(0.0, s.flowTime * 0.4)),
-                fbm(p * 1.8 + float2(5.2, 1.3 - s.flowTime * 0.3))
-            );
+            // Two rounds of bending, large then small, each carried by the one
+            // before. It rises slowly as it goes.
+            float t = s.drift;
+            float2 q = p * float2(1.0, 1.25) - float2(0.0, t * 0.55);
+            float2 a = float2(vnoise(float3(q * 1.5, t * 0.9)),
+                              vnoise(float3(q * 1.5 + 17.0, t * 0.9))) - 0.5;
+            float2 r = q + a * 0.95;
+            float2 b = float2(vnoise(float3(r * 3.4 + 5.0, t * 1.4)),
+                              vnoise(float3(r * 3.4 + 31.0, t * 1.4))) - 0.5;
+            r += b * 0.36;
 
-            float warpPower = 1.2 + s.lowBass * 1.4 + s.midBass * 0.6;
-            float2 r = float2(
-                fbm(p * 2.2 + 4.0 * q + float2(1.7, 9.2) + s.flowTime * 0.5),
-                fbm(p * 2.2 + 4.0 * q + float2(8.3, 2.8) - s.flowTime * 0.4)
-            ) * warpPower;
+            float broad = vnoise(float3(r * 2.1, t * 0.8 + 3.0));
+            float fine  = vnoise(float3(r * 5.2 + 9.0, t * 1.2));
+            float wisp  = vnoise(float3(r * 12.0 + 21.0, t * 1.7));
+            float density = broad * 0.58 + fine * 0.28 + wisp * 0.14;
 
-            float smokeField = fbm(p * 2.5 + 3.0 * r + s.turbulence * 0.2);
+            // The folds. A sheet of smoke is brightest where it is seen edge on,
+            // which is a line that follows the flow.
+            float2 sheet = float2(fold(vnoise(float3(r * float2(2.6, 1.5) + 40.0, t))),
+                                  fold(vnoise(float3(r * float2(5.4, 2.6) + 60.0, t * 1.3))));
+            float silk = pow(sheet.x, 7.0) * 0.80 + pow(sheet.y, 8.0) * 0.55;
 
-            // Razor-sharp core filament lines inside the smoke
-            float filament1 = pow(max(1.0 - abs(sin(smokeField * 18.0 + s.flowTime * 2.0)), 0.0), 16.0);
-            float filament2 = pow(max(1.0 - abs(cos(smokeField * 24.0 - s.flowTime * 1.5)), 0.0), 20.0);
+            // The same smoke a little nearer the light. Where it is thinner
+            // there, the light gets through to here.
+            float2 toLight = float2(-sign(p.x) * 0.05, -0.07);
+            float ahead = vnoise(float3((r + toLight) * 2.1, t * 0.8 + 3.0));
+            float lit = clamp(0.55 + (broad - ahead) * 3.2, 0.12, 1.5);
 
-            // Luxury Smoke Palette (Velvety Violet, Champagne Silk, Opal Cyan)
-            float3 silkBase   = float3(0.18, 0.12, 0.35);
-            float3 champagne  = float3(0.95, 0.85, 0.68);
-            float3 opalCyan   = float3(0.30, 0.80, 0.95);
+            float veil = smoothstep(0.28, 0.74, density);
+            float smoke = veil * lit * 0.70 + silk * (0.20 + 0.90 * veil);
 
-            float3 col = float3(0.0);
-            col += silkBase * smoothstep(0.35, 0.85, smokeField) * 1.2;
-            col += opalCyan * pow(smokeField, 3.5) * (0.8 + s.mids * 1.2);
-            col += champagne * (filament1 + filament2) * (s.treble * 3.0 + 0.3);
+            // One light each side, warm and cool, mixing across the floor.
+            float3 warm = float3(1.00, 0.50, 0.42);
+            float3 cool = float3(0.36, 0.62, 1.00);
+            float across = smoothstep(-0.75, 0.75, p.x + a.x * 0.6);
+            float3 light = mix(warm, cool, across);
+            light = mix(light, float3(0.80, 0.74, 0.92), 0.30);
 
-            // Apply perimeter edge mask and presence
-            col *= edgeMask * s.presence * (0.8 + s.lowBass * 0.7) * u.dim;
-
-            float3 finalColor = themeGrade(col, u);
-            return float4(finalColor, 1.0);
+            float level = 0.34 + s.swell * 0.36;
+            float3 col = light * smoke * level;
+            // Hats catch on the folds, faintly.
+            col += float3(0.85, 0.90, 1.0) * silk * silk * s.treble * 0.16;
+            col *= where * s.body * 2.0;
+            return finishOverlay(col, in.position.xy, 0.62, u);
         }
         """
     }

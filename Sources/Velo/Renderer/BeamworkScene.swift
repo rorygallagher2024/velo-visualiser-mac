@@ -91,14 +91,8 @@ final class BeamworkScene: VeloScene {
     // MARK: Show state
 
     private var gate = BandGate()
-    /// The kick as an event rather than a level: 1 as it lands, gone before the
-    /// next. `BandGate` cannot give this. Under a steady four-to-the-floor its
-    /// bass sits at full, which is right for a meter and useless for a dimmer.
-    private var kick: Float = 0
-    private var bassAverage: Float = 0
-    private var bassWas: Float = 0
-    private var kickLanded = false
-    private var sinceKick: Float = 9
+    private var kicks = KickFollower()
+    private var kick: Float { kicks.value }
     private var clock: Float = 0
     private var sweep: Float = 0
     private var pulse: Float = 0
@@ -173,7 +167,7 @@ final class BeamworkScene: VeloScene {
     func update(audio: AudioEngine, dt: Float) {
         let bands = audio.currentBands()
         gate.update(bands: bands, dt: dt)
-        followKick(bands: bands, dt: dt)
+        kicks.update(bands: bands, open: gate.level[0] > 0.05, dt: dt)
         clock += dt
         advanceBeat(dt: dt)
 
@@ -205,22 +199,6 @@ final class BeamworkScene: VeloScene {
         moveCamera(dt: dt)
     }
 
-    /// A kick is the bass rising quickly past where it has lately been.
-    private func followKick(bands: [Float], dt: Float) {
-        kick *= exp(-dt * 6.5)
-        guard bands.count >= 8 else { return }
-        let bass = bands[0..<8].reduce(0, +) / 8
-        let rising = bass - bassWas > 0
-        let over = bass - bassAverage
-        let was = kick
-        if rising, gate.level[0] > 0.05 { kick = max(kick, smoothstep(0.02, 0.12, over)) }
-        sinceKick += dt
-        kickLanded = kick > 0.6 && was < 0.55 && sinceKick > 0.25
-        if kickLanded { sinceKick = 0 }
-        bassAverage += over * min(dt * (over > 0 ? 7 : 12), 1)
-        bassWas = bass
-    }
-
     private func advanceBeat(dt: Float) {
         let bus = BeatBus.current
         beatPhase += dt / max(beatPeriod, 0.15)
@@ -229,7 +207,7 @@ final class BeamworkScene: VeloScene {
         if detected { pulse = 1 }
         // A chase has to arrive with the kick, so where there is a kick the
         // grid is set by that. The detector covers music without one.
-        if kickLanded || (detected && sinceKick > 2) {
+        if kicks.landed || (detected && kicks.since > 2) {
             // Either can be fooled by something off the beat, and moving the
             // grid to it would send every chase back to the start halfway down
             // the hall. A few in a row, though, and it is the grid that is
