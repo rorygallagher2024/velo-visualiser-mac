@@ -527,7 +527,8 @@ picture of somebody at a booth before deciding anything, and measure how much of
 the middle of the frame is lit during a loud passage.
 
 `OverlayShaders` holds the rules that came out of that, and Laser Array, Silk
-Smoke, Prism Aura, Cyber Horizon, Ink Bloom and the Chromatic pair use it:
+Smoke, Prism Aura, Cyber Horizon, Ink Bloom, the Chromatic pair, Starscape, Edge
+Equaliser, Murmuration and Night Rain use it:
 
 * `clearOfMiddle` keeps light off the person.
 * `finishOverlay` limits by the strongest channel, so overlaps keep their colour
@@ -541,6 +542,32 @@ are faint on purpose; leave them.
 
 Point sprites need their size caps scaled with the canvas. `ChromaticLens` had a
 flat 90 pixel cap, which made every large disc half the size at 4K.
+
+## Key Wheel
+
+`KeyFinder` keeps its own 16,384-sample window, because the shared analyser's bins
+are 47 Hz apart and cannot separate notes. It was tested on generated tracks, 96 of
+them over all 24 keys with drums and pitched up to 35 cents either way: 72 exact,
+and the other 24 one step away on the wheel, which still mixes. Those are
+progressions like i-VI-III-VII, whose notes belong equally to the relative major.
+Leaning toward minor fixes them and breaks the same number of major ones, so it
+does not lean; the wheel shows the runner-up instead. It has not been scored
+against a library of real tracks with known keys.
+
+New instruments go at the end of `SceneCatalog.names` and into `lateInstruments`,
+since favourites and MIDI slots are saved as positions.
+
+## Event Horizon
+
+Each ray is stepped through the bent space round the hole, with a step in
+proportion to its distance from the centre: about 60 steps for most, up to 110 for
+one that circles. Glow and jets are integrated exactly across each step rather than
+sampled, which is what lets the steps be that long without banding. Only rays that
+pass close to the shadow's edge are supersampled.
+
+The disc reads a ring buffer of the last ten seconds of spectrum. The threads of
+gas run as two sets that take turns, because one set left alone is wound finer than
+a pixel within a minute.
 
 ## Removed
 
