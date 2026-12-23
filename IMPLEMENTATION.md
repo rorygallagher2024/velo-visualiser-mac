@@ -482,7 +482,7 @@ Mainstage is the only user, because it needs what one pass cannot give: bloom,
 which is light from *other* pixels, and haze computed at half size and
 upsampled by depth.
 
-Three things to know before adding another:
+Things to know before adding another:
 
 * The textures are shared across in-flight frames, so every stage waits on
   earlier fragment work, including the first of a frame.
@@ -496,7 +496,17 @@ Three things to know before adding another:
 * One huge fragment function is slower than the same work in two. Adding the
   line arrays took the surface pass from 15 to 17.5 ms, and doing less
   intersection work made it no better. Marking `addStage` `noinline` brought it
-  to about 13.5. Try that before cutting detail.
+  to about 13.5. Try that before cutting detail, but time it: the same trick on
+  the crowd loop cost 1.5 ms instead of saving any.
+* Draw a thing once and place it many times. Mainstage's crowd is 24 people ray
+  marched into one sheet (`msPeople`) that stores normals and materials, not
+  colour, so every copy is lit where it stands and wears its own clothes. The
+  sheet is marked `alternates`, which redraws half of it each frame. That only
+  works where nothing reads across the middle of the image.
+* Switch each pass off in turn before optimising one. The crowd looked like the
+  cost, but the lens flares were projecting every lamp again for every pixel,
+  and doing that once a frame in Swift helped more than most of the crowd work.
+  With the crowd, Mainstage is around 15.5 ms at 4K on an M5 Pro.
 
 ## Removed
 

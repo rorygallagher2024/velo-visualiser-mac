@@ -11,6 +11,11 @@ import Foundation
 struct ScenePass {
     let fragment: String
     var scale: Float = 1
+    /// Redraw the left and right halves on alternate frames, keeping the other
+    /// from last time. For a stage whose contents move slowly enough to be a
+    /// frame old, at half the cost. The image must not depend on its neighbours
+    /// across the middle.
+    var alternates = false
 }
 
 /// The pipelines, textures and bindings behind a multi-pass scene.
@@ -37,6 +42,9 @@ final class ScenePassGraph {
     private let tables: [[MTL4ArgumentTable]]
     private(set) var textures: [MTLTexture] = []
     private var size = (width: 0, height: 0)
+    /// Frames encoded into the current textures. Counted here and not by the
+    /// scene, so two canvases sharing a scene cannot each get only one half.
+    private var encoded = 0
 
     init?(
         device: MTLDevice, compiler: MTL4Compiler, library: MTLLibrary,
@@ -104,6 +112,7 @@ final class ScenePassGraph {
         let old = textures
         textures = fresh
         size = (width, height)
+        encoded = 0
         return old
     }
 
@@ -116,12 +125,21 @@ final class ScenePassGraph {
         for i in passes.indices {
             let descriptor = MTL4RenderPassDescriptor()
             descriptor.colorAttachments[0].texture = textures[i]
-            descriptor.colorAttachments[0].loadAction = .dontCare
+            // New textures hold garbage, so the first frame is always whole.
+            let half = passes[i].alternates && encoded > 0
+            descriptor.colorAttachments[0].loadAction = half ? .load : .dontCare
             descriptor.colorAttachments[0].storeAction = .store
             guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
             else { continue }
             Self.waitForEarlierPasses(encoder)
             encoder.setRenderPipelineState(pipelines[i])
+            if half {
+                let w = textures[i].width, middle = w / 2
+                let left = encoded % 2 == 0
+                encoder.setScissorRect(MTLScissorRect(
+                    x: left ? 0 : middle, y: 0,
+                    width: left ? middle : w - middle, height: textures[i].height))
+            }
             let table = tables[slot][i]
             bind(table, reading: i, uniforms: uniforms, data: data, history: history)
             encoder.setArgumentTable(table, stages: .fragment)
@@ -129,6 +147,7 @@ final class ScenePassGraph {
             encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
             encoder.endEncoding()
         }
+        encoded += 1
     }
 
     /// The table for the final draw, with every stage's output bound.
