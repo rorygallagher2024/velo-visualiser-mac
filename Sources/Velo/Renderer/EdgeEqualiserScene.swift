@@ -2,9 +2,15 @@ import Foundation
 
 /// "Edge Equaliser" — the spectrum wrapped around the frame, centre left clear.
 ///
-/// An analyser that doubles as a border: bars grow inward from a rounded
-/// rectangle hugging the screen edge, so a camera feed or any other content
-/// sits inside it untouched.
+/// An analyser that doubles as a border: one fine line of light round the edge of
+/// the frame, pushed inward wherever the music has energy.
+///
+/// It used to be a row of bars with white heads. In a loud passage every bar
+/// reached full length at once, which made a thick white frame that covered a
+/// quarter of the picture and had stopped saying anything about the spectrum. So
+/// the levels are now scaled to the loudest part of the mix rather than to
+/// silence, which keeps a shape in the line however hard the track is, and the
+/// line itself is a couple of pixels wide.
 ///
 /// Three things about the geometry are worth stating, because the obvious way
 /// to build this gets all three wrong and it is why the first version looked
@@ -12,15 +18,13 @@ import Foundation
 ///
 /// **The path is a rounded rectangle, and pixels are placed on it by arc
 /// length.** Picking the nearest of four straight edges instead splits the
-/// frame along its diagonals, and since bars on the bottom run vertically while
-/// bars on the side run horizontally, those diagonals show up as hard seams
-/// with a wedge of mismatched bars either side. Around a rounded path the
-/// inward direction turns continuously and the bars simply fan through the
+/// frame along its diagonals, and those show up as hard seams. Around a rounded
+/// path the inward direction turns continuously and the line simply follows the
 /// corner.
 ///
 /// **Everything is measured in units of screen height, not in UV.** Depth
-/// expressed as a fraction of each axis makes a bar on the side 1.8x longer
-/// than the same bar on the bottom at 16:9, which is what made the old one look
+/// expressed as a fraction of each axis makes a peak on the side 1.8x longer
+/// than the same peak on the bottom at 16:9, which is what made the old one look
 /// lopsided — the value was honest, the geometry was not.
 ///
 /// **The spectrum is mirrored rather than wrapped.** Running bins 0 to 127 once
@@ -35,67 +39,72 @@ final class EdgeEqualiserScene: VeloScene {
 
     private static let bins = AudioEngine.binCount
 
-    /// Learned per-bin quiet level. Without it the bars never reach zero,
-    /// because a silent room reads about a third of full scale on this scale.
-    private var floor = SpectrumFloor(count: EdgeEqualiserScene.bins)
-    /// Shared bar physics: fast attack, slow release, and a peak that hangs
-    /// then falls under gravity.
     private var columns = ColumnBallistics(count: EdgeEqualiserScene.bins)
+    private var target = [Float](repeating: 0, count: EdgeEqualiserScene.bins)
     private var gate = BandGate()
+    private var kicks = KickFollower()
+    /// The loudest bin lately. Levels are measured down from here.
+    private var ceiling: Float = 0.6
+    private var body: Float = 0
 
     init() {
-        columns.attackRate = 42
-        columns.releaseRate = 9
-        columns.peakHoldSec = 0.75
-        columns.peakGravity = 0.55
+        columns.attackRate = 26
+        columns.releaseRate = 6
     }
 
     func update(audio: AudioEngine, dt: Float) {
-        gate.update(bands: audio.currentBands(), dt: dt)
-        floor.update(bins: audio.currentBins(), dt: dt)
-        columns.update(targets: floor.value, dt: dt)
+        let bands = audio.currentBands()
+        gate.update(bands: bands, dt: dt)
+        kicks.update(bands: bands, open: gate.level[0] > 0.05, dt: dt)
+        body += (gate.presence - body) * min(dt * (gate.presence > body ? 3 : 1.4), 1)
+
+        let bins = audio.currentBins()
+        guard bins.count == Self.bins else { return }
+        let loudest = bins.max() ?? 0
+        ceiling += (max(loudest, 0.45) - ceiling) * min(dt * (loudest > ceiling ? 6 : 0.35), 1)
+        // A spectrum falls away toward the top, so the range tilts with it or
+        // the hats would never move the line.
+        for i in 0..<Self.bins {
+            let tilt = Float(i) / Float(Self.bins - 1) * 0.16
+            let above = 1 - (ceiling - tilt - bins[i]) / 0.40
+            target[i] = min(max(above, 0), 1) * gate.presence
+        }
+        columns.update(targets: target, dt: dt)
     }
 
     func writeData(into pointer: UnsafeMutableRawPointer) {
-        let p = pointer.bindMemory(to: Float.self, capacity: 4 + Self.bins * 2)
-        p[0] = BeatBus.current.visualEnvelope
-        p[1] = gate.presence
+        let p = pointer.bindMemory(to: Float.self, capacity: 4 + Self.bins)
+        p[0] = BeatBus.showBeatsOnVisuals ? kicks.swell : 0.3
+        p[1] = body
         p[2] = 0
         p[3] = 0
-        for i in 0..<Self.bins {
-            p[4 + i] = columns.level[i]
-            p[4 + Self.bins + i] = columns.peak[i]
-        }
+        for i in 0..<Self.bins { p[4 + i] = columns.level[i] }
     }
 
     var shaderSource: String {
         """
         \(Self.shaderPreamble)
         \(Self.fullscreenVertexShader)
+        \(OverlayShaders.common)
 
         constant int   BINS    = \(Self.bins);
-        constant float INSET   = 0.012;
-        constant float CORNER  = 0.160;
-        constant float MAXLEN  = 0.092;
-        /// Drawn bars. Fewer than there are bins, and the bins are sampled
-        /// across them: 128 around the half-perimeter is finer than the eye can
-        /// read and turns to moire where the corners fan.
-        constant int   BARS    = 96;
-        /// Nothing is drawn past this depth, and the spill is faded to nothing
-        /// by it. Both numbers matter: interior pixels resolve to a nearest-path
-        /// point that is meaningless for them, and letting the spill reach that
-        /// far drew two faint vertical lines down the frame where the corner
-        /// arcs give way to the straight edges.
-        constant float REACH   = 0.092 * 1.45;
+        constant float INSET   = 0.022;
+        constant float CORNER  = 0.110;
+        /// How far in a full-scale peak pushes the line.
+        constant float MAXLEN  = 0.070;
+        /// Nothing is drawn past this depth, and the glow is faded to nothing by
+        /// it: interior pixels resolve to a nearest-path point that is
+        /// meaningless for them, and light reaching that far drew faint vertical
+        /// lines down the frame where the corners meet the straight edges.
+        constant float REACH   = 0.125;
         constant float PI_     = 3.14159265;
 
         struct EqData {
-            float envelope;
-            float presence;
+            float swell;
+            float body;
             float pad0;
             float pad1;
             float level[BINS];
-            float peak[BINS];
         };
 
         /// Signed distance to a rounded rectangle, negative inside.
@@ -127,15 +136,35 @@ final class EdgeEqualiserScene: VeloScene {
             return inner.x + radius * PI_ + 2.0 * inner.y + (inner.x - q.x);
         }
 
+        /// The spectrum as a curve: seven bins under a bell, and its slope.
+        static inline float2 curveAt(float x, constant EqData &s) {
+            float at = x * float(BINS - 1);
+            int mid = int(round(at));
+            float sum = 0.0, lean = 0.0, weight = 0.0, leanWeight = 0.0;
+            for (int k = -3; k <= 3; k++) {
+                int i = clamp(mid + k, 0, BINS - 1);
+                float d = float(mid + k) - at;
+                float w = exp(-d * d * 0.42);
+                sum += s.level[i] * w;
+                weight += w;
+                float dw = 0.84 * d * w;
+                lean += s.level[i] * dw;
+                leanWeight += dw;
+            }
+            float value = sum / weight;
+            return float2(value, (lean - value * leanWeight) / weight * float(BINS - 1));
+        }
+
         fragment float4 veloFragment(VSOut vs [[stage_in]],
                                      constant Uniforms &u [[buffer(0)]],
                                      constant EqData &s [[buffer(1)]])
         {
+            if (s.body < 0.003) { return float4(0.0, 0.0, 0.0, 1.0); }
             float aspect = u.resolution.x / max(u.resolution.y, 1.0);
             float2 uv = float2(vs.position.x, u.resolution.y - vs.position.y)
                         / u.resolution;
             // Height units: one unit tall, `aspect` units wide. Every length
-            // below is in these, so a bar is the same size on every edge.
+            // below is in these, so a peak is the same size on every edge.
             float2 p = (uv - 0.5) * float2(aspect, 1.0);
             float2 q = abs(p);
 
@@ -149,87 +178,42 @@ final class EdgeEqualiserScene: VeloScene {
             // Nothing to draw well inside the frame. The early-out is most of
             // the picture, and it is what keeps this at a fifth of a
             // millisecond.
-            if (depth > REACH) { return float4(0.0); }
+            if (depth > REACH) { return float4(0.0, 0.0, 0.0, 1.0); }
 
             float halfPerimeter = 2.0 * inner.x + 2.0 * inner.y + PI_ * radius;
             float arc = arcPosition(p, q, inner, radius);
             float t = clamp(arc / halfPerimeter, 0.0, 1.0);
 
-            float fbar = t * float(BARS);
-            int barIdx = clamp(int(fbar), 0, BARS - 1);
-            float cell = fbar - float(barIdx);
-            int idx = clamp(int((float(barIdx) + 0.5)
-                                / float(BARS) * float(BINS)), 0, BINS - 1);
-
-            float level = s.level[idx];
-            float peak = s.peak[idx];
-            float len = level * MAXLEN;
-
+            float2 curve = curveAt(t, s);
             float px = 1.0 / u.resolution.y;
-            float aa = 1.6 * px;
 
-            // Bar body, from the path inward to its length.
-            float body = smoothstep(-aa, aa, depth)
-                       * (1.0 - smoothstep(len - aa, len + aa, depth));
+            // Distance to the line itself, not straight in from the edge, so it
+            // stays one width as it climbs the side of a peak.
+            float len = curve.x * MAXLEN;
+            float slope = curve.y * MAXLEN / halfPerimeter;
+            float off = (depth - len) / sqrt(1.0 + slope * slope);
+            float wide = max(0.0013, px * 0.9);
+            float line = exp(-off * off / (wide * wide)) * min(0.0013 / wide, 1.0);
 
-            // Gap between neighbours, in cell fraction rather than in pixels so
-            // it stays proportional as bars fan through a corner.
-            float gapW = 0.17;
-            float gap = smoothstep(0.0, gapW, cell)
-                      * (1.0 - smoothstep(1.0 - gapW, 1.0, cell));
+            // Light spills from the line back toward the edge, a little, so a
+            // peak has some body to it. Almost none goes inward.
+            float back = depth < len ? exp(-(len - depth) * 30.0) : 0.0;
+            float glow = exp(-abs(off) * 85.0);
+            float fade = (1.0 - smoothstep(REACH * 0.6, REACH, depth))
+                       * smoothstep(-0.014, 0.0, depth);
 
-            // Shade each bar across its width as a cylinder rather than a flat
-            // strip. Costs one sine and is the difference between a row of
-            // rectangles and a row of lit rods — and because the profile is
-            // computed in cell fraction rather than in pixels, it survives the
-            // corners, where the bars are wedges and a pixel-space highlight
-            // would drift off centre.
-            float across = sin(cell * PI_);
-            float rod = 0.42 + 0.58 * pow(max(across, 0.0), 0.55);
-
-            // The hot tip. A real analyser's bar is brightest at its head, and
-            // it is what lets you read the shape at a glance.
-            float capW = 0.010;
-            float cap = exp(-pow((depth - len) / capW, 2.0)) * step(0.004, level);
-
-            // Peak hold, falling under gravity.
-            float pk = peak * MAXLEN;
-            float mark = exp(-pow((depth - pk) / (0.7 * capW), 2.0))
-                       * step(0.02, peak);
-
-            // Spill past the head, and a little bloom outside the path so the
-            // frame has a soft outer edge rather than a cut line.
-            float spill = exp(-max(depth - len, 0.0) * 26.0) * level
-                        * (1.0 - smoothstep(REACH * 0.55, REACH, depth));
-            float outer = exp(-max(-depth, 0.0) * 60.0);
-
-            // Deep blue at the bottom through cyan to a warm top end. Restrained
-            // on purpose: this sits over somebody's camera feed, and a full
-            // rainbow border competes with whatever is inside it.
-            float3 lowC = float3(0.10, 0.32, 1.00);
-            float3 midC = float3(0.12, 0.95, 0.88);
-            float3 hiC  = float3(1.00, 0.72, 0.32);
+            // Blue at the bottom through cyan to a warm top end.
+            float3 lowC = float3(0.16, 0.36, 1.00);
+            float3 midC = float3(0.14, 0.86, 0.88);
+            float3 hiC  = float3(1.00, 0.66, 0.34);
             float3 base = (t < 0.55) ? mix(lowC, midC, t / 0.55)
                                      : mix(midC, hiC, (t - 0.55) / 0.45);
 
-            float beat = s.envelope;
-            // The body is deliberately dim and the head is bright. A bar lit
-            // evenly along its length reads as a filled block, and a border of
-            // filled blocks is a wall — which is the opposite of what an overlay
-            // is for.
-            float3 col = base * (body * gap * rod * (0.22 + level * 0.46)
-                                 + spill * 0.26 * outer);
-            col += float3(1.0, 0.98, 0.94) * cap * gap * rod
-                 * (0.34 + level * 1.05);
-            col += base * mark * gap * 1.25;
-            col *= 1.0 + beat * 0.45;
-            col *= 0.30 + 0.70 * s.presence;
-
-            // Tone map. The old one multiplied a saturated colour by up to 2.2
-            // and clipped, so every loud bar turned into a white slab and the
-            // colour was lost exactly where the eye was looking.
-            col = col / (1.0 + col * 0.62);
-            return float4(themeGrade(col, u) * u.dim, 1.0);
+            float lift = 0.75 + s.swell * 0.45;
+            float3 col = mix(base, float3(1.0), 0.30) * line * (0.42 + curve.x * 0.75) * lift;
+            col += base * (glow * 0.17 + back * 0.15) * (0.25 + curve.x) * lift;
+            col *= fade * s.body;
+            return finishOverlay(col, vs.position.xy, 0.85, u);
         }
         """
     }

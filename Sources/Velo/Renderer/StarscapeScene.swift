@@ -2,11 +2,14 @@ import Foundation
 
 /// "Starscape" — ported from Android.
 ///
-/// A hyperspace star field flying toward the viewer. Stars loop through depth
-/// and rush outward from the vanishing point as they arrive, smearing into
-/// radial streaks at speed. Bass accelerates the warp and swells the stars,
-/// highs drive a per-star twinkle, and each beat bursts a third of the field
-/// into a fresh colour.
+/// A star field drifting past the viewer. Stars loop through depth and pass
+/// outward as they arrive, smearing into fine radial streaks at speed.
+///
+/// As an overlay it has one problem to solve: the vanishing point of a star
+/// field is the middle of the frame, which is where the person is. So stars are
+/// dark until they are well clear of it, and what is seen is the ones going by
+/// at the sides. The section of the track sets the pace, the kick lifts the
+/// light, highs drive a per-star twinkle, and in silence there is nothing.
 ///
 /// Drawn as point sprites, the way the Android original draws it. The first
 /// attempt here searched a per-pixel hash grid for stars instead, which is the
@@ -24,70 +27,60 @@ final class StarscapeScene: VeloScene {
 
     let name = "Starscape"
 
-    /// More than Android's 1800: a Mac canvas is several times the area of a
-    /// phone's and the field reads as sparse at the same count.
-    private static let starCount = 3000
+    private static let starCount = 1500
 
     let draw = SceneDraw.points(StarscapeScene.starCount)
 
-    private var energy = BandEnergy()
+    private var gate = BandGate()
+    private var kicks = KickFollower()
+    private var pace: Float = 0
+    private var body: Float = 0
     private var travel: Float = 0
     private var warpRate: Float = 0
-    private var flash: Float = 0
-    private var flashHue: Float = 0
-    private var lastBeatCount = 0
 
-    private let baseSpeed: Float = 0.06     // depth units per second
-    private let bassBoost: Float = 0.28     // extra speed at full bass
-    private let flashFall: Float = 3.0      // beat-flash fade, ~0.33 s
+    private let baseSpeed: Float = 0.035    // depth units per second
+    private let bassBoost: Float = 0.085    // extra speed in a heavy passage
 
     func update(audio: AudioEngine, dt: Float) {
-        energy.update(bands: audio.currentBands(), dt: dt)
+        let bands = audio.currentBands()
+        gate.update(bands: bands, dt: dt)
+        kicks.update(bands: bands, open: gate.level[0] > 0.05, dt: dt)
+        // Slow. Speed that jumps with every kick reads as stuttering video.
+        pace += (gate.level[0] - pace) * min(dt * 0.8, 1)
+        body += (gate.presence - body) * min(dt * (gate.presence > body ? 2.5 : 1.2), 1)
 
         // Kept as a rate as well as an accumulation: the shader needs the
         // current speed to work out how far each star moved, and so how long
         // its streak should be.
-        warpRate = baseSpeed + energy.low * bassBoost
+        warpRate = baseSpeed + pace * bassBoost
         // Wrapped, not left to grow. Depth is read through fract() anyway, and
         // an ever-climbing float loses the precision the wrap depends on.
         travel = (travel + warpRate * dt).truncatingRemainder(dividingBy: 1)
-
-        let bus = BeatBus.current
-        if BeatBus.showBeatsOnVisuals, bus.beatCount != lastBeatCount {
-            lastBeatCount = bus.beatCount
-            flash = 1
-            flashHue = (flashHue + 0.37).truncatingRemainder(dividingBy: 1)
-        } else {
-            lastBeatCount = bus.beatCount
-            flash = max(flash - dt * flashFall, 0)
-        }
     }
 
     func writeData(into pointer: UnsafeMutableRawPointer) {
-        let p = pointer.bindMemory(to: Float.self, capacity: 6)
+        let p = pointer.bindMemory(to: Float.self, capacity: 5)
         p[0] = travel
-        p[1] = energy.low
-        p[2] = energy.high
-        p[3] = flash
-        p[4] = flashHue
-        p[5] = warpRate
+        p[1] = body
+        p[2] = gate.level[3]
+        p[3] = BeatBus.showBeatsOnVisuals ? kicks.swell : 0.3
+        p[4] = warpRate
     }
 
     var shaderSource: String {
         """
         \(Self.shaderPreamble)
+        \(OverlayShaders.common)
 
         struct StarData {
             float travel;
-            float bass;
+            float body;
             float high;
-            float flash;
-            float flashHue;
+            float swell;
             float warp;      // depth units per second, for the streak length
         };
 
-        constant float FLASH_FRAC     = 0.35;   // share of stars that burst
-        constant float STREAK_SECONDS = 0.05;   // shutter time for the smear
+        constant float STREAK_SECONDS = 0.09;   // shutter time for the smear
         constant float MAX_SPRITE_PX  = 192.0;  // bound on a near star's fill
 
         struct VSOut {
@@ -96,7 +89,6 @@ final class StarscapeScene: VeloScene {
             float3 tint;
             float  bright;
             float  seed;
-            float  sel;
             float2 dir;      // streak axis, in sprite space
             float  stretch;  // sprite length over sprite width
         };
@@ -107,10 +99,6 @@ final class StarscapeScene: VeloScene {
             float3 p3 = fract(float3(p) * float3(0.1031, 0.1030, 0.0973));
             p3 += dot(p3, p3.yzx + 33.33);
             return fract((p3.xxy + p3.yzz) * p3.zyx);
-        }
-
-        static inline float3 palette(float t) {
-            return 0.5 + 0.5 * cos(6.28318 * (t + float3(0.0, 0.33, 0.67)));
         }
 
         // Radial expansion. Stars crowd the vanishing point while far away and
@@ -158,16 +146,13 @@ final class StarscapeScene: VeloScene {
 
             // A second, independent draw for the star's own character.
             float3 g = hash31(float(vid) * 1.618 + 91.7);
-            float sel = g.x;
             float seed = g.y;
-            float flashStar = step(sel, FLASH_FRAC);
 
             // Sizes are pixels at a 1080-tall reference, scaled with the canvas
             // so a star stays the same apparent size on a 4K display instead of
             // shrinking to a speck.
             float dpi = max(u.resolution.y / 1080.0, 1.0);
-            float corePx = mix(1.5, 5.0, z) * dpi * (1.0 + s.bass * 1.6);
-            corePx *= 1.0 + s.flash * flashStar * 1.6;
+            float corePx = mix(1.8, 6.0, z * z) * (0.7 + g.x * g.x * 1.1) * dpi;
             // Never below a pixel and a half. A sprite smaller than a pixel is
             // exactly the aliasing this visual used to have: it flickers as it
             // crosses pixel centres instead of fading. Depth is carried by
@@ -189,14 +174,17 @@ final class StarscapeScene: VeloScene {
             // Fade in at the horizon and out at the edge, so the depth
             // wrap-around is invisible.
             float fade = smoothstep(0.0, 0.05, z) * (1.0 - smoothstep(0.92, 1.0, z));
-            float bright = z * z * fade;
+            float bright = z * fade * (0.40 + 1.10 * g.z * g.z);
+            // Dark until it is clear of whoever is in the middle.
+            bright *= clearOfMiddle(float2(clipNow.x * aspect, clipNow.y) * 0.5, 0.24, 0.54);
             // Spread the same light along a longer streak rather than letting
             // fast stars turn into solid bars.
             out.bright = bright / pow(out.stretch, 0.35);
 
-            out.tint = mix(float3(0.6, 0.75, 1.0), float3(1.0, 0.95, 0.85), seed);
+            // Mostly cold white, some warm, and a few with real colour in them.
+            out.tint = mix(float3(0.58, 0.76, 1.0), float3(1.0, 0.90, 0.76), seed);
+            if (g.x > 0.86) { out.tint = seed > 0.5 ? float3(0.80, 0.50, 1.0) : float3(0.36, 0.80, 1.0); }
             out.seed = seed;
-            out.sel = sel;
             return out;
         }
 
@@ -222,15 +210,9 @@ final class StarscapeScene: VeloScene {
             float twinkle = 0.7 + 0.3 * sin(u.time * 6.0 + in.seed * 100.0);
             twinkle = mix(1.0, twinkle, s.high);     // highs drive the twinkle
 
-            float3 col = in.tint * in.bright * glow * twinkle;
-            col *= 1.0 + s.bass * 2.0;               // HDR on the beat
-
-            // Beat flash: a third of the stars burst bright in a per-beat hue.
-            float flashStar = step(in.sel, FLASH_FRAC);
-            float3 flashCol = palette(s.flashHue + in.sel);
-            col += flashStar * s.flash * flashCol * glow * (0.6 + in.bright * 3.0);
-
-            return float4(themeGrade(col, u) * u.dim, 1.0);
+            float3 col = in.tint * in.bright * glow * twinkle
+                       * s.body * (2.1 + s.swell * 1.5);
+            return finishOverlay(col, in.position.xy, 0.80, u);
         }
         """
     }
