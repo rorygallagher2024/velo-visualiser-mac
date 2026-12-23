@@ -470,6 +470,34 @@ GLSL to MSL, the things that actually bite:
 * Framebuffer origin is top left, so every instrument needs the flip in the
   preamble or it stands on its head.
 
+## Multi-pass scenes
+
+A scene is one fullscreen fragment unless it says otherwise. `VeloScene.passes`
+lets one declare offscreen stages that run before `veloFragment`, each a named
+fragment in the same source at its own scale, each able to read the ones before
+it. `ScenePassGraph` owns the pipelines, textures and argument tables. A scene
+that declares none takes exactly the path it always did.
+
+Mainstage is the only user, because it needs what one pass cannot give: bloom,
+which is light from *other* pixels, and haze computed at half size and
+upsampled by depth.
+
+Three things to know before adding another:
+
+* The textures are shared across in-flight frames, so every stage waits on
+  earlier fragment work, including the first of a frame.
+* Metal 4 command buffers do not retain what they reference. Replaced textures
+  and outgoing scenes go through `Renderer.retire` and are let go only once no
+  queued frame can be reading them.
+* Many layers per pixel times many lights is where the time goes. Lighting the
+  crowd per person per head was 80 ms at 4K. The same light baked once a frame
+  into a small plan of the field, and each surface asking only about the heads
+  that can reach it, brought the whole scene to around 16 ms.
+* One huge fragment function is slower than the same work in two. Adding the
+  line arrays took the surface pass from 15 to 17.5 ms, and doing less
+  intersection work made it no better. Marking `addStage` `noinline` brought it
+  to about 13.5. Try that before cutting detail.
+
 ## Removed
 
 **Stereo Scope.** Needs true L/R, which meant making the ring interleaved
