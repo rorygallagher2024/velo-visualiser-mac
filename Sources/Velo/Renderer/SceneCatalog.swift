@@ -46,6 +46,7 @@ enum SceneCatalog {
         "Murmuration",
         "Ink Bloom",
         "Dielectric",
+        "Night Rain",
     ]
 
     /// Indices of the overlay visuals, in catalogue order.
@@ -56,9 +57,16 @@ enum SceneCatalog {
     /// twice.
     static let instrumentIndices: [Int] =
         (0..<generativeStart).filter { !overlayNames.contains(names[$0]) }
+            + names.indices.filter { lateInstruments.contains(names[$0]) }
+
+    /// Instruments added since the list was frozen. They sit at the end, like
+    /// anything new, because favourites and MIDI slots are saved as positions.
+    private static let lateInstruments: Set<String> = ["Key Wheel"]
 
     static let generativeIndices: [Int] =
-        (generativeStart..<names.count).filter { !overlayNames.contains(names[$0]) }
+        (generativeStart..<names.count).filter {
+            !overlayNames.contains(names[$0]) && !lateInstruments.contains(names[$0])
+        }
 
     static let names = [
         // Instruments: honest readouts of the signal.
@@ -129,6 +137,9 @@ enum SceneCatalog {
         "Beamwork",
         "Cymatics",
         "Mainstage",
+        "Key Wheel",
+        "Night Rain",
+        "Event Horizon",
     ]
 
     static func makeAll() -> [VeloScene] {
@@ -199,6 +210,9 @@ enum SceneCatalog {
             BeamworkScene(),
             CymaticsScene(),
             MainstageScene(),
+            KeyWheelScene(),
+            NightRainScene(),
+            EventHorizonScene(),
         ]
     }
 

@@ -11,6 +11,10 @@ import Foundation
 struct ScenePass {
     let fragment: String
     var scale: Float = 1
+    /// Most lines to draw, however tall the canvas. For a stage whose cost per
+    /// pixel is high and whose picture is soft enough to enlarge: 4K is four
+    /// times the work of 1080p and here would not show it.
+    var tallest: Int?
     /// Redraw the left and right halves on alternate frames, keeping the other
     /// from last time. For a stage whose contents move slowly enough to be a
     /// frame old, at half the cost. The image must not depend on its neighbours
@@ -99,10 +103,12 @@ final class ScenePassGraph {
         if size == (width, height), textures.count == passes.count { return nil }
         var fresh: [MTLTexture] = []
         for pass in passes {
+            var scale = pass.scale
+            if let tallest = pass.tallest { scale = min(scale, Float(tallest) / Float(height)) }
             let descriptor = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba16Float,
-                width: max(1, Int(Float(width) * pass.scale)),
-                height: max(1, Int(Float(height) * pass.scale)),
+                width: max(1, Int(Float(width) * scale)),
+                height: max(1, Int(Float(height) * scale)),
                 mipmapped: false)
             descriptor.usage = [.renderTarget, .shaderRead]
             descriptor.storageMode = .private
